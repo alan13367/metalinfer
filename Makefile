@@ -1,0 +1,61 @@
+CXX := clang++
+CXXFLAGS := -std=c++20 -O3 -DNDEBUG -Wall -Wextra -Isrc -MMD -MP
+OBJCFLAGS := -fobjc-arc -Wno-deprecated-declarations
+LDLIBS := -framework Metal -framework Foundation
+BUILD := build
+
+# Compiled as one unit, in this order: common.metal has what the others share.
+KERNELS := $(addprefix kernels/,common.metal matvec.metal matmul.metal hyper_connection.metal \
+             linear_attention.metal attention.metal moe.metal ple.metal mtp.metal)
+
+SRCS := $(wildcard src/*/*.cpp src/*/*.mm)
+OBJS := $(patsubst src/%,$(BUILD)/%.o,$(SRCS)) $(BUILD)/kernels.o
+UNIT_TESTS := $(patsubst tests/unit/%.cpp,$(BUILD)/tests/%,$(wildcard tests/unit/*.cpp))
+MODEL_TESTS := $(patsubst tests/model/%.mm,$(BUILD)/tests/%,$(wildcard tests/model/*.mm))
+
+all: qwen-mlx
+
+qwen-mlx: $(OBJS) $(BUILD)/main.mm.o
+	$(CXX) $^ -o $@ $(LDLIBS)
+
+$(BUILD)/%.cpp.o: src/%.cpp
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(BUILD)/%.mm.o: src/%.mm
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(OBJCFLAGS) -c $< -o $@
+
+# The kernel sources are embedded in the binary and compiled when it starts.
+# #line keeps file names and line numbers in compiler messages right.
+$(BUILD)/kernels.metal: $(KERNELS) Makefile
+	@mkdir -p $(@D)
+	@for f in $(KERNELS); do echo "#line 1 \"$$f\""; cat $$f; done > $@
+
+$(BUILD)/kernels.cpp: $(BUILD)/kernels.metal
+	@cd $(BUILD) && xxd -i kernels.metal > kernels.cpp
+
+$(BUILD)/kernels.o: $(BUILD)/kernels.cpp
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+# Quick tests that need neither the model nor the GPU.
+test: $(UNIT_TESTS)
+	@for t in $^; do $$t || exit 1; done
+
+# Tests against the real model; see tests/model/README.md.
+model-tests: $(MODEL_TESTS)
+
+$(BUILD)/tests/%: tests/unit/%.cpp $(OBJS)
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) -Itests $< $(OBJS) -o $@ $(LDLIBS)
+
+$(BUILD)/tests/%: tests/model/%.mm $(OBJS)
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(OBJCFLAGS) -Itests $< $(OBJS) -o $@ $(LDLIBS)
+
+clean:
+	rm -rf $(BUILD) qwen-mlx
+
+-include $(shell find $(BUILD) -name '*.d' 2>/dev/null)
+
+.PHONY: all test model-tests clean

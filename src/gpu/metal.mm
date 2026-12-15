@@ -1,0 +1,117 @@
+#include "gpu/metal.h"
+
+Metal& Metal::get() {
+    static Metal m;
+    return m;
+}
+
+void Metal::init(const char* source, size_t len) {
+    if (dev) return;
+    dev = MTLCreateSystemDefaultDevice();
+    check(dev != nil, "no Metal device");
+    queue = [dev newCommandQueue];
+    check(queue != nil, "no command queue");
+    NSError* err = nil;
+    MTLCompileOptions* opts = [MTLCompileOptions new];
+    opts.languageVersion = MTLLanguageVersion3_2;
+    opts.mathMode = MTLMathModeFast;
+    NSString* src = [[NSString alloc] initWithBytes:source length:len encoding:NSUTF8StringEncoding];
+    lib = [dev newLibraryWithSource:src options:opts error:&err];
+    if (!lib) die(std::string("Metal compile failed:\n") + (err ? [[err localizedDescription] UTF8String] : "unknown"));
+    MTLResidencySetDescriptor* d = [MTLResidencySetDescriptor new];
+    d.initialCapacity = 1024;
+    resident = [dev newResidencySetWithDescriptor:d error:&err];
+    check(resident != nil, "residency set");
+    [queue addResidencySet:resident];
+    event = [dev newSharedEvent];
+    check(event != nil, "shared event");
+}
+
+Pipe Metal::pipe(const std::string& name) {
+    auto it = pipes.find(name);
+    if (it != pipes.end()) return it->second;
+    id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name.c_str()]];
+    if (!fn) die("missing kernel function: " + name);
+    NSError* err = nil;
+    Pipe ps = [dev newComputePipelineStateWithFunction:fn error:&err];
+    if (!ps) die("pipeline " + name + ": " + (err ? [[err localizedDescription] UTF8String] : "?"));
+    check(ps.threadExecutionWidth == 32, "unexpected SIMD width for " + name);
+    pipes[name] = ps;
+    return ps;
+}
+
+id<MTLBuffer> Metal::alloc(size_t bytes) {
+    id<MTLBuffer> b = [dev newBufferWithLength:(bytes + 255) / 256 * 256 options:MTLResourceStorageModeShared];
+    if (!b) die("buffer alloc failed for " + std::to_string(bytes) + " bytes");
+    [resident addAllocation:b];
+    return b;
+}
+
+MBuf Metal::allocNow(size_t bytes) {
+    MBuf b(alloc(bytes));
+    [resident commit];
+    return b;
+}
+
+void Metal::release(MBuf& b) {
+    if (!b.valid()) return;
+    [resident removeAllocation:b.b];
+    [resident commit];
+    b = MBuf();
+}
+
+void Metal::wire() {
+    [resident commit];
+    [resident requestResidency];
+}
+
+void Cmd::begin() {
+    cb = [Metal::get().queue commandBufferWithUnretainedReferences];
+    enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+    check(enc != nil, "compute encoder");
+}
+
+void Cmd::split() {
+    commit();
+    parts.push_back(cb);
+    begin();
+}
+
+void Cmd::finish() {
+    if (enc) [enc endEncoding];
+    enc = nil;
+}
+
+void Cmd::commit() {
+    finish();
+    if (cb.status == MTLCommandBufferStatusNotEnqueued) [cb commit];
+}
+
+void Cmd::wait() {
+    commit();
+    [cb waitUntilCompleted];
+    parts.push_back(cb);
+    for (auto& p : parts)
+        if (p.error) die(std::string("metal error: ") + [[p.error localizedDescription] UTF8String]);
+    parts.clear();
+}
+
+void Cmd::commitSignal() {
+    Metal& m = Metal::get();
+    finish();
+    signal = ++m.eventValue;
+    [cb encodeSignalEvent:m.event value:signal];
+    [cb commit];
+}
+
+bool Cmd::waitSignal(double until) {
+    id<MTLSharedEvent> ev = Metal::get().event;
+    const double left = until - nowSec();
+    if (left > 0.0005) usleep((useconds_t)(left * 1e6));
+    if (ev.signaledValue >= signal) return false;
+    for (uint32_t i = 1; ev.signaledValue < signal; i++) {
+        __builtin_arm_wfe();   // dozes ~1 us per round
+        if (i % 1024 == 0 && cb.status == MTLCommandBufferStatusError) wait();
+    }
+    return true;
+}

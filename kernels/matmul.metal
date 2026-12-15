@@ -1,0 +1,99 @@
+// ============================================================================
+// Prefill path: the same stages for up to 2048 tokens at once, built on 8x8
+// matrix tiles. Token counts are padded to 32 by the caller.
+// ============================================================================
+
+// Dequantises 16 consecutive values.
+template <int BITS> inline void deq16(device const uchar* w, uint sb, thread float4* o) {
+    const float s = sb_s(sb), b = sb_b(sb);
+    if (BITS == 8) {
+        uint4 q = *(device const uint4*)w;
+        UNROLL for (int i = 0; i < 4; ++i) o[i] = float4(as_type<uchar4>(q[i])) * s + b;
+    } else {
+        uint2 q = *(device const uint2*)w;
+        UNROLL for (int i = 0; i < 2; ++i) {
+            float4 lo = float4(as_type<uchar4>(q[i] & 0x0f0f0f0fu)), hi = float4(as_type<uchar4>((q[i] >> 4) & 0x0f0f0f0fu));
+            o[i * 2] = float4(lo.x, hi.x, lo.y, hi.y) * s + b;
+            o[i * 2 + 1] = float4(lo.z, hi.z, lo.w, hi.w) * s + b;
+        }
+    }
+}
+
+// Token embeddings, each written `rep` times in a row. grid = (512, T)
+kernel void pf_embed(device const uchar4* W [[buffer(0)]], device const uint* SB [[buffer(1)]],
+                     device const int* Ids [[buffer(2)]], device float4* X [[buffer(3)]],
+                     constant int& rep [[buffer(4)]], uint2 gid [[thread_position_in_grid]]) {
+    const size_t id = Ids[gid.y];
+    const uint sb = SB[id * 32 + gid.x / 16];
+    const float4 v = float4(W[id * 512 + gid.x]) * sb_s(sb) + sb_b(sb);
+    for (int r = 0; r < rep; ++r) X[((size_t)gid.y * rep + r) * 512 + gid.x] = v;
+}
+
+// Every lane holds two horizontally adjacent elements of a simdgroup_float8x8,
+// at this (row, column). Lets matrices be filled from gathered rows and read
+// back without a detour through threadgroup memory.
+inline int2 frag(uint lane) {
+    return int2((lane >> 4) * 4 + ((lane >> 1) & 3), (lane & 1) * 2 + ((lane >> 3) & 1) * 4);
+}
+
+// Y[t][row] = X[t] . W[row]; one threadgroup = 32 rows x NS*32 tokens, each
+// simdgroup computing 32x32 outputs from shared dequantised weights. K may span
+// several 2048-column segments. BITS 16 = plain bf16 weights.
+template <int BITS, int G, int K, int NS>
+kernel void qmm(device const uchar* W [[buffer(0)]], device const uint* SB [[buffer(1)]],
+                device const float* X [[buffer(2)]], device float* Y [[buffer(3)]],
+                constant int& M [[buffer(4)]], constant int& xStride [[buffer(5)]], constant int& yStride [[buffer(6)]],
+                uint2 tg [[threadgroup_position_in_grid]], uint sgid [[simdgroup_index_in_threadgroup]],
+                uint lane [[thread_index_in_simdgroup]]) {
+    constexpr int SK = K < 2048 ? K : 2048, SEG = K / SK, RB = SK * BITS / 8, NG = BITS == 16 ? 0 : SK / G;
+    constexpr int PER = 16 / NS;   // float4 items to dequantise per thread and 64 columns
+    threadgroup float Wt[64 * 32];   // [column][row]
+    simdgroup_float8x8 a[4][4];
+    UNROLL for (int i = 0; i < 4; ++i) UNROLL for (int j = 0; j < 4; ++j) a[i][j] = simdgroup_float8x8(0);
+    const int tid = sgid * 32 + lane, row0 = tg.x * 32;
+    const size_t t0 = (tg.y * NS + sgid) * 32;
+    device const float* x = X + t0 * xStride;
+    for (int seg = 0; seg < SEG; ++seg) {
+        for (int c = 0; c < SK; c += 64) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            UNROLL for (int p = 0; p < PER; ++p) {
+                const int it = tid * PER + p, r = it / 16, cc = (it % 16) * 4;
+                const size_t row = (size_t)seg * M + row0 + r;
+                float4 v;
+                if (BITS == 16) v = float4(*(device const bfloat4*)(W + row * RB + (c + cc) * 2));
+                else {
+                    const uint sb = SB[row * NG + c / G];
+                    v = float4(*(device const uchar4*)(W + row * RB + c + cc)) * sb_s(sb) + sb_b(sb);
+                }
+                UNROLL for (int i = 0; i < 4; ++i) Wt[(cc + i) * 32 + r] = v[i];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int k = 0; k < 64; k += 8) {
+                simdgroup_float8x8 w[4], xx;
+                UNROLL for (int j = 0; j < 4; ++j) simdgroup_load(w[j], Wt + k * 32 + j * 8, 32);
+                UNROLL for (int i = 0; i < 4; ++i) {
+                    simdgroup_load(xx, x + i * 8 * xStride + seg * 2048 + c + k, xStride);
+                    UNROLL for (int j = 0; j < 4; ++j) simdgroup_multiply_accumulate(a[i][j], xx, w[j], a[i][j]);
+                }
+            }
+        }
+    }
+    device float* y = Y + t0 * yStride + row0;
+    UNROLL for (int i = 0; i < 4; ++i)
+        UNROLL for (int j = 0; j < 4; ++j) simdgroup_store(a[i][j], y + i * 8 * yStride + j * 8, yStride);
+}
+
+INST("qmm_wide", qmm<8, 64, 8192, 4>)
+INST("qmm_wide_rest", qmm<8, 64, 8192, 1>)
+INST("qmm_oproj", qmm<8, 64, 4096, 4>)
+INST("qmm_oproj_rest", qmm<8, 64, 4096, 1>)
+INST("qmm_proj", qmm<8, 64, 2048, 4>)
+INST("qmm_proj_rest", qmm<8, 64, 2048, 1>)
+INST("qmm_sglu", qmm<8, 128, 2048, 4>)
+INST("qmm_sglu_rest", qmm<8, 128, 2048, 1>)
+INST("qmm_sdown", qmm<8, 128, 512, 4>)
+INST("qmm_sdown_rest", qmm<8, 128, 512, 1>)
+INST("qmm_up", qmm<8, 64, 256, 4>)
+INST("qmm_up_rest", qmm<8, 64, 256, 1>)
+INST("qmm_router", qmm<16, 64, 2048, 4>)
+INST("qmm_router_rest", qmm<16, 64, 2048, 1>)

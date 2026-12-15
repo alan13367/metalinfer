@@ -1,0 +1,33 @@
+#pragma once
+#include "engine/generate.h"
+#include "server/chat_request.h"
+#include "server/http.h"
+#include "server/turn_queue.h"
+#include <atomic>
+#include <string>
+
+/// OpenAI-compatible API. Every connection has its own thread; the model
+/// answers one request at a time, in order of arrival.
+class Server {
+public:
+    /// `defaults` applies to what a request leaves open.
+    Server(Model& model, const Tokenizer& tokenizer, std::string modelName, const GenParams& defaults);
+
+    /// Serves until the process ends.
+    void run(const std::string& host, int port);
+
+private:
+    static constexpr double kHoldSec = 600;   // how long the model stays in memory after a request
+
+    Model& model;
+    const Tokenizer& tokenizer;
+    const std::string modelName;
+    const GenParams defaults;
+    SessionCache cache;
+    TurnQueue turns;
+    std::atomic<double> lastUse{0};
+
+    void handle(HttpConnection& c);
+    void chat(HttpConnection& c, const std::string& body);
+    void holdMemory();
+};
