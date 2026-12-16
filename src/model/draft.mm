@@ -71,6 +71,7 @@ int Model::draft(int next, int* out, int k) {
     Cmd c;
     c.begin();
     int last = encodeCatchUp(c, next, true) - 1;
+    uint64_t picked[kStep];
     for (int d = 0;; d++) {   // each draft is picked on the GPU and fed to the next one
         const MBuf id = s.mOut.at((size_t)d * sizeof(int));
         c.run(pArgPart, {s.mLog, s.mBest}, {}, kDraftVocab / 4096, 8);
@@ -78,12 +79,26 @@ int Model::draft(int next, int* out, int k) {
         c.run(pArgPick, {s.mBest, id}, {kDraftVocab / 4096}, 1, 1);
         c.barrier();
         if (d + 1 == k) break;
+        picked[d] = c.splitSignal();
         encodeMtp(c, s.x.at((size_t)last * 8192 * F), id, 1, pos + d, true);
         last = 0;
     }
     c.commitSignal();
-    c.waitSignal(0);
-    std::copy_n((const int*)s.mOut.host(), k, out);
+    picked[k - 1] = c.signal;
+    // The step that checks the drafts needs their n-gram rows, and the GPU would
+    // be idle while they are read. So each token's rows are read here, while the
+    // GPU works on the draft after it. Only the last draft's are left to step().
+    const std::vector<int>& h = seq->history;
+    std::vector<int> tail(h.end() - std::min<size_t>(2, h.size()), h.end());
+    tail.push_back(next);
+    for (int d = 0; d < k; d++) {
+        const Ngram tok = ngramAt(tail, (int)tail.size() - 1);
+        readStepRows(&tok, d, 1);
+        c.waitSignal(0, picked[d]);
+        out[d] = ((const int*)s.mOut.host())[d];
+        tail.push_back(out[d]);
+    }
+    if (c.failed()) c.wait();   // throws
     times.draft += nowSec() - t0;
     return k;
 }

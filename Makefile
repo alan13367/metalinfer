@@ -16,7 +16,7 @@ MODEL_TESTS := $(patsubst tests/model/%.mm,$(BUILD)/tests/%,$(wildcard tests/mod
 
 all: qwen-mlx
 
-qwen-mlx: $(OBJS) $(BUILD)/main.mm.o
+qwen-mlx: $(OBJS) $(BUILD)/main.cpp.o
 	$(CXX) $^ -o $@ $(LDLIBS)
 
 $(BUILD)/%.cpp.o: src/%.cpp

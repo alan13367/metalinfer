@@ -39,6 +39,7 @@ void Model::allocState() {
         in[i].ids = al(n + 1);
         in[i].rows = MBuf(Metal::get().alloc(n * 16 * 80));
     }
+    for (Ngram& n : stepRows) n.fill(-1);
     const size_t nl = layers.size();
     gdnState.resize(nl); gdnReplay.resize(nl); gdnRing.resize(nl); idxRaw.resize(nl);
     for (size_t i = 0; i < nl; i++) {

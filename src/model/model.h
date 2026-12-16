@@ -3,6 +3,7 @@
 #include "model/layers.h"
 #include "model/offload.h"
 #include "model/sequence.h"
+#include <array>
 #include <atomic>
 #include <functional>
 #include <string>
@@ -130,6 +131,8 @@ private:
     MBuf arena;
     Offload offload;
     struct Inputs { MBuf ids, rows; } in[kStepInputs + 1];
+    typedef std::array<int, 3> Ngram;     // a token and the two before it, which choose its table rows
+    Ngram stepRows[kStep];                // whose rows in[kStepInputs] holds
     struct Pipes {
         Pipe proj, head, hcDown, oproj, hcUp, gdnProj, router, topk, glu, sglu, moeDown;
     } one, multi;
@@ -155,8 +158,11 @@ private:
     static void layoutArena(Scratch& s, MBuf arena, size_t T);
     void allocState();
     void clearState();
-    /// Where the table rows of history[first, first+T) are.
-    void ngramRows(const PleW& pw, int first, int T, NgramRow* out) const;
+    /// Token i of a list and the two before it.
+    Ngram ngramAt(const std::vector<int>& tokens, int i) const;
+    /// Where the 16 table rows of a token are.
+    static void ngramRows(const PleW& pw, const Ngram& tok, NgramRow* out);
+    void readStepRows(const Ngram* tok, int first, int n);
     void readInputs(const Inputs& to, int first, int T);
     void encodeInputs(Cmd& c, const Inputs& from, int T);
     template <class Fn> void statePieces(int at, Fn f) const;

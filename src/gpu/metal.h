@@ -124,12 +124,17 @@ struct Cmd {
         dirty = false;
     }
     void finish();                      // end encoding
+    bool failed() const;                // so far; wait() then reports it
     void commit();
     void wait();
     /// commit() plus an event the CPU can poll. waitSignal() sleeps until
     /// `until`, then polls, which avoids the wake-up latency of wait(). Returns
     /// false if the GPU was already done when the sleep ended.
     void commitSignal();
-    bool waitSignal(double until);
+    bool waitSignal(double until) { return waitSignal(until, signal); }
+    /// The same for a part of the job: split() plus the event. Returns the value
+    /// to wait for.
+    uint64_t splitSignal();
+    bool waitSignal(double until, uint64_t value);
     double gpuSeconds() const { return cb.GPUEndTime - cb.GPUStartTime; }
 };

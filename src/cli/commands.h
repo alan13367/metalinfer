@@ -3,7 +3,7 @@
 
 // One function per command; each returns the exit code.
 
-// --- for users (chat.mm, serve.mm, service.mm, launch.mm, models.cpp)
+// --- for users (chat.mm, serve.mm, service.mm, launch.cpp, models.cpp)
 int runChat(const Options& o);
 int runGen(const Options& o);
 int runServe(const Options& o);

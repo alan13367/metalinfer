@@ -1,4 +1,5 @@
 #include "gpu/metal.h"
+#include <algorithm>
 
 Metal& Metal::get() {
     static Metal m;
@@ -147,14 +148,26 @@ void Cmd::commitSignal() {
     [cb commit];
 }
 
-bool Cmd::waitSignal(double until) {
+uint64_t Cmd::splitSignal() {
+    Metal& m = Metal::get();
+    const uint64_t value = ++m.eventValue;
+    signalEvent(m.event, value);
+    return value;
+}
+
+bool Cmd::failed() const {
+    auto bad = [](id<MTLCommandBuffer> b) { return b.status == MTLCommandBufferStatusError; };
+    return bad(cb) || std::any_of(parts.begin(), parts.end(), bad);
+}
+
+bool Cmd::waitSignal(double until, uint64_t value) {
     id<MTLSharedEvent> ev = Metal::get().event;
     const double left = until - nowSec();
     if (left > 0.0005) usleep((useconds_t)(left * 1e6));
-    if (ev.signaledValue >= signal) return false;
-    for (uint32_t i = 1; ev.signaledValue < signal; i++) {
+    if (ev.signaledValue >= value) return false;
+    for (uint32_t i = 1; ev.signaledValue < value; i++) {
         __builtin_arm_wfe();   // dozes ~1 us per round
-        if (i % 1024 == 0 && cb.status == MTLCommandBufferStatusError) wait();
+        if (i % 1024 == 0 && failed()) wait();
     }
     return true;
 }

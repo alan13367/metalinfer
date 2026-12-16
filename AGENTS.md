@@ -25,7 +25,7 @@ xcrun metal -std=metal3.2 -fsyntax-only build/kernels.metal    # check kernels, 
 
 ## Layout
 
-`main.mm` → `cli` → `server` → `engine` → `model` → `text`, `gpu` → `base`. A folder only includes from the ones after it, and `text` and `gpu` do not include each other. `text` and the protocol code in `server` stay free of GPU code, so that the unit tests can run without a model.
+`main.cpp` → `cli` → `server` → `engine` → `model` → `text`, `gpu` → `base`. A folder only includes from the ones after it, and `text` and `gpu` do not include each other. `text` and the protocol code in `server` stay free of GPU code, so that the unit tests can run without a model.
 
 - The Makefile finds sources by wildcard, one folder deep: `src/*/*.cpp`, `src/*/*.mm`, `tests/unit/*.cpp`, `tests/model/*.mm`.
 - A new kernel file has to be added to `KERNELS` in the Makefile. `common.metal` comes first, because all of them are compiled as one unit.

@@ -8,39 +8,54 @@
 #include <thread>
 #include <unistd.h>
 
-void Model::ngramRows(const PleW& pw, int first, int T, NgramRow* src) const {
+Model::Ngram Model::ngramAt(const std::vector<int>& tokens, int i) const {
+    // Cut at the last end-of-sequence.
     const int eos = cfg.pleEos;
-    const std::vector<int>& history = seq->history;
-    for (int t = 0; t < T; t++) {
-        // The two previous tokens, cut at the last end-of-sequence.
-        const int i = first + t;
-        int64_t tok[3] = {history[i], eos, eos};
-        if (i >= 1 && history[i - 1] != eos) {
-            tok[1] = history[i - 1];
-            if (i >= 2 && history[i - 2] != eos) tok[2] = history[i - 2];
-        }
-        int64_t h2 = tok[0] * pw.mult[0] ^ tok[1] * pw.mult[1], h3 = h2 ^ tok[2] * pw.mult[2];
-        for (int h = 0; h < 16; h++) {
-            int64_t row = (h < 8 ? h2 : h3) % pw.sizes[h] + pw.offs[h];
-            long sh = row / pw.shardSize, r = row % pw.shardSize;
-            src[t * 16 + h] = {pw.w[sh] + r * 64, pw.s[sh] + r * 8, pw.b[sh] + r * 8, pw.fd[sh], pw.base[sh]};
-        }
+    Ngram tok = {tokens[i], eos, eos};
+    if (i >= 1 && tokens[i - 1] != eos) {
+        tok[1] = tokens[i - 1];
+        if (i >= 2 && tokens[i - 2] != eos) tok[2] = tokens[i - 2];
+    }
+    return tok;
+}
+
+void Model::ngramRows(const PleW& pw, const Ngram& tok, NgramRow* out) {
+    const int64_t h2 = tok[0] * pw.mult[0] ^ tok[1] * pw.mult[1], h3 = h2 ^ tok[2] * pw.mult[2];
+    for (int h = 0; h < 16; h++) {
+        int64_t row = (h < 8 ? h2 : h3) % pw.sizes[h] + pw.offs[h];
+        long sh = row / pw.shardSize, r = row % pw.shardSize;
+        out[h] = {pw.w[sh] + r * 64, pw.s[sh] + r * 8, pw.b[sh] + r * 8, pw.fd[sh], pw.base[sh]};
     }
 }
 
-/// One step's rows: all reads are queued before the first row is touched, so a
-/// cold one costs ~9 us instead of ~110 us of serial page faults.
-static void copyRows(const std::vector<NgramRow>& rows, uint8_t* out) {
-    for (const NgramRow& r : rows)
-        for (const uint8_t* p : {r.w, r.s, r.b}) {
-            radvisory a{(off_t)(p - r.base), 64};
-            fcntl(r.fd, F_RDADVISE, &a);
+/// Reads the rows of n tokens of the next step, from its token `first` on. Those
+/// that draft() has read already are kept: the same 3 tokens have the same rows.
+void Model::readStepRows(const Ngram* tok, int first, int n) {
+    for (auto& L : layers) {
+        if (!L.ple.on) continue;
+        NgramRow rows[kStep * 16];
+        int missing[kStep], m = 0;
+        for (int t = first; t < first + n; t++) {
+            if (stepRows[t] == tok[t - first]) continue;
+            ngramRows(L.ple, tok[t - first], rows + m * 16);
+            missing[m++] = t;
         }
-    for (const NgramRow& r : rows) {
-        memcpy(out, r.w, 64);
-        memcpy(out + 64, r.s, 8);
-        memcpy(out + 72, r.b, 8);
-        out += 80;
+        // All reads are queued before the first row is touched, so a cold one
+        // costs ~9 us instead of ~110 us of serial page faults.
+        for (int i = 0; i < m * 16; i++)
+            for (const uint8_t* p : {rows[i].w, rows[i].s, rows[i].b}) {
+                radvisory a{(off_t)(p - rows[i].base), 64};
+                fcntl(rows[i].fd, F_RDADVISE, &a);
+            }
+        for (int k = 0; k < m; k++) {
+            uint8_t* out = (uint8_t*)in[kStepInputs].rows.host() + missing[k] * 16 * 80;
+            for (const NgramRow* r = rows + k * 16; r < rows + (k + 1) * 16; r++, out += 80) {
+                memcpy(out, r->w, 64);
+                memcpy(out + 64, r->s, 8);
+                memcpy(out + 72, r->b, 8);
+            }
+            stepRows[missing[k]] = tok[missing[k] - first];
+        }
     }
 }
 
@@ -74,13 +89,19 @@ void Model::readInputs(const Inputs& to, int first, int T) {
         ids[t] = first + t < (int)h.size() ? h[first + t] : 0;
         check(ids[t] >= 0 && ids[t] < embed.M, "token id out of range");
     }
+    if (T <= kStep) {
+        Ngram tok[kStep];
+        for (int t = 0; t < T; t++) tok[t] = ngramAt(h, first + t);
+        readStepRows(tok, 0, T);
+        times.host += nowSec() - t0;
+        return;
+    }
     for (auto& L : layers) {
         if (!L.ple.on) continue;
         std::vector<NgramRow> rows((size_t)T * 16);
-        ngramRows(L.ple, first, T, rows.data());
-        (T <= kStep ? copyRows : readRows)(rows, (uint8_t*)to.rows.host());
+        for (int t = 0; t < T; t++) ngramRows(L.ple, ngramAt(h, first + t), &rows[(size_t)t * 16]);
+        readRows(rows, (uint8_t*)to.rows.host());
     }
-    if (T <= kStep) times.host += nowSec() - t0;
 }
 
 /// Expands inputs to the residual streams s.x and the n-gram embeddings s.plE.
