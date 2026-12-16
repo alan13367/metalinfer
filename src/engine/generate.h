@@ -22,7 +22,7 @@ struct GenHooks {
     /// character). A last call with id -1 may bring leftover text. Returning
     /// false ends the generation.
     std::function<bool(int tok, const std::string& piece)> token;
-    /// During the prefill, about every two seconds.
+    /// During the prefill, every two to three seconds.
     std::function<bool(int done, int total)> progress;
 };
 

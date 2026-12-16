@@ -10,7 +10,7 @@ cli/                 options, terminal chat, serve, background service, agent la
 server/              HTTP, the OpenAI protocol, request queue
 engine/              conversation cache, sampling, speculative decoding loop
 model/               the network: weights, state, passes
-text/       gpu/     tokenizer, prompt format, reply parser  |  Metal wrapper
+text/       gpu/     tokenizer, prompt format, reply parser  |  Metal and Neural Engine wrappers
 base/                errors, files, JSON, SIMD helpers
 ```
 
@@ -18,7 +18,7 @@ base/                errors, files, JSON, SIMD helpers
 
 | Folder | Files |
 |---|---|
-| `model/` | `load` reads the checkpoint · `state` buffers and snapshots · `inputs` embeddings and n-gram rows · `prefill` chunks of up to 2048 tokens · `step` passes of 1 to 8 tokens · `draft` the MTP head · `sequence` the KV cache of one conversation · `profile` time per kernel |
+| `model/` | `load` reads the checkpoint · `state` buffers and snapshots · `inputs` embeddings and n-gram rows · `prefill` chunks of up to 4096 tokens · `offload` the part of prefill that runs on the Neural Engine · `step` passes of 1 to 8 tokens · `draft` the MTP head · `sequence` the KV cache of one conversation · `profile` time per kernel |
 | `engine/` | `session_cache` reuse between requests · `generate` the generation loop · `drafter` chooses the tokens to check · `repeat_finder` · `sampler` |
 | `cli/` | `models` finds and names models · `settings` the default model and port · `service` the launchd agent · `launch` runs a coding agent on the server |
 | `server/` | `http` transport · `chat_request` and `chat_reply` the two directions of the protocol · `server` puts them together · `turn_queue`, `stop_filter` |
@@ -26,11 +26,33 @@ base/                errors, files, JSON, SIMD helpers
 
 ## Two paths through the model
 
-**Prefill** handles up to 2048 tokens per pass with matrix kernels. One chunk runs, the next is queued behind it, and a thread reads the n-gram rows of the one after.
+**Prefill** handles up to 4096 tokens per pass with matrix kernels, or 2048 on the GPU alone. One chunk runs, the next is queued behind it, and a thread reads the n-gram rows of the one after. Compute is the limit here, so the Neural Engine helps; the next section describes how.
 
 **Step** handles 1 to 8 tokens per pass with kernels that read the weights as one contiguous stream, because memory bandwidth is the limit there. The dense matrices use the GPU's matrix units, which work on 8 tokens at once, so for them 8 tokens cost about as much as 1. The experts are different: each token picks its own, so a pass reads more of them the wider it is. One pass takes about 11 ms for 1 token, 17 ms for 4 and 21 ms for 8.
 
 That makes long drafts worthwhile when they are likely to be right. `Drafter` takes them from two sources: the MTP head, which costs about 1 ms per token, and an earlier place in the context that continues the last few tokens, which is free. It learns during a generation how often each is right, and extends a draft as long as that should raise the tokens per second. One pass checks the draft together with the token before. Emitted tokens always come from the model's own logits, so drafts change the speed and not the choice. The next pass is encoded while the current one runs.
+
+## Prefill on two processors
+
+The Neural Engine multiplies large fp16 matrices faster than the GPU does (about 14 against 9 TFLOPS for the projections), and running both at once hardly slows either. It only takes networks of fixed shape, so it gets the dense matrices, in two programs per layer:
+
+| | Runs on |
+|---|---|
+| first hyper-connection | GPU |
+| projections before attention | Neural Engine, `proj` |
+| attention or linear attention | GPU |
+| output projection, residual streams, second hyper-connection, router scores, shared expert | Neural Engine, `after` |
+| choice of experts, experts | GPU |
+
+A layer alternates between the two, so one of them would always wait. A chunk is therefore cut into 2 to 4 parts that are in different stages. `Offload::plan` simulates both processors with typical stage times and returns the order of the stages for the GPU. The parts pass through attention in order, because each one continues the state of the one before.
+
+- **Programs** are built by `AneProgram` (`gpu/ane`) as Core ML networks in memory. They process 256 tokens at a time, the fastest size for these matrices. Matrices with more than 2048 columns are cut into pieces, which is nearly twice as fast.
+- **Memory** is shared without copying, but the layout is transposed, so `kernels/ane.metal` converts on the way in and out.
+- **Order** is kept by `AneQueue`. The GPU sets an event when the input of a job is ready. The command buffers that need the job's output already have their place in the GPU's queue, but are only committed once the job has ended. The GPU never waits for the Neural Engine itself: macOS aborts command buffers that wait for more than 5 seconds, for example because the Mac went to sleep, and then refuses everything else on that queue.
+- **Loading** happens in the background. Prefill checks before every chunk whether the programs are ready, and uses the GPU alone if they are not, if they failed to load, if the chunk has fewer than 384 tokens, or if the Mac has less than 36 GB.
+- **Failures** of a program end the request with an error, because the state is garbage then. The programs are freed, and later prompts use the GPU alone until the model is loaded again.
+
+Three choices were made for accuracy. The weights are fp16, because 8 bits per value with one scale per row doubled the error. And `silu` is computed as x · sigmoid(x), because the built-in function is off by up to 0.015. Values are divided by 4 before they are squared for the RMS norm: the first token of a prompt reaches about 170, and fp16 overflows at 256 squared.
 
 ## State
 
@@ -59,8 +81,8 @@ At most 12 snapshots are kept. The one that is cheapest to recompute goes first.
 
 The weights are copies in ordinary memory, 20 GB, so macOS could only reclaim them by swapping. The server therefore frees them after a while (`Model::sleep`) and reads them again for the next request (`Model::wake`). Sequences and snapshots stay.
 
-The n-gram table is never loaded. Each prompt token needs 48 small reads from it, so a chunk does about 100,000, from 64 threads: the SSD is only fast with many requests in flight.
+The n-gram table is never loaded. Each prompt token needs 48 small reads from it, so a chunk does up to 200,000, from 64 threads: the SSD is only fast with many requests in flight.
 
 ## Numerics
 
-Passes of different widths round differently. When two tokens are nearly tied, greedy output can therefore depend on the draft depth or on what was cached. Resuming from a snapshot repeats the same computation exactly.
+Passes of different widths round differently. So do the GPU and the Neural Engine. When two tokens are nearly tied, greedy output can therefore depend on the draft depth, on what was cached, or on whether the Neural Engine was ready yet. Resuming from a snapshot repeats the same computation exactly. The developer tools (`force`, `logits`, `check`) never use it, so their output can be compared between builds.

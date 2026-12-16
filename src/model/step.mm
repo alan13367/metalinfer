@@ -69,7 +69,10 @@ void Model::encodeAttn(Cmd& c, int li, int T, Arg at, int limit) {
     const AttnW& a = layers[li].attn;
     const bool batch = T > kStep, sparse = needsSparse(limit);
     c.run(ps.attnPrep, {s.p, a.qn, a.kn, ropeFreq, s.q, seq->k[li], seq->v[li]}, {at}, (size_t)T * 18, 1);
-    c.run(ps.idxKeys, {s.p, a.ikn, ropeFreq, idxRaw[li], seq->pool[li]}, {at, T}, (size_t)std::min(T, 16) + T / 4 + 1, 1);
+    c.run(ps.idxKeys, {s.p, a.ikn, ropeFreq, idxRaw[li], seq->pool[li]}, {at, T}, (size_t)T / 4 + 1, 1);
+    // A long pass overwrites the raw keys that its first block still needs.
+    auto keepRaw = [&] { c.run(ps.idxRaw, {s.p, idxRaw[li]}, {at, T}, (size_t)std::min(T, 16), 1); };
+    if (!batch) keepRaw();
     if (sparse) {
         c.run(ps.idxQuery, {s.p, a.iqn, ropeFreq, s.iq}, {at}, (size_t)T * 4, 1);
         const int nb = (limit / 4 + 31) / 32 * 32, range = batch ? 256 : 32;
@@ -86,6 +89,7 @@ void Model::encodeAttn(Cmd& c, int li, int T, Arg at, int limit) {
     }
     c.barrier();
     if (batch) {
+        keepRaw();
         c.run(ps.attnBatch, {s.q, seq->k[li], seq->v[li], s.p, s.gy, s.sel}, {at, sparse ? 513 : 0}, (size_t)T * 2, 4);
         return;
     }

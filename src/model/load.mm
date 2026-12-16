@@ -20,6 +20,8 @@ void Model::load(const std::string& dir, const ModelOptions& options) {
     allocState();
     reset();
     loadPipelines();
+    // Its copies of the weights would not fit next to a long context in less.
+    useAne = options.ane && [NSProcessInfo processInfo].physicalMemory >= 36ull << 30;
     if (options.weights) wake();
 }
 
@@ -28,6 +30,7 @@ void Model::wake() {
     loadWeights();
     Metal::get().wire();
     weightsIn = true;
+    if (useAne) offload.start(layers, cfg.nLayers, kChunk);
 }
 
 void Model::sleep() {
@@ -36,6 +39,7 @@ void Model::sleep() {
     if (lastPass.cb) lastPass.wait();
     lastPass = {};
     dropAhead();   // encoded with the buffers that go now
+    offload.stop();
     for (LayerW& L : layers) {
         const bool full = L.full;
         L = {};
@@ -179,7 +183,7 @@ void Model::loadPipelines() {
     };
     one = family("_one");
     multi = family("_multi");
-    ps = {p("hc_norm"), p("attn_prep"), p("idx_keys"), p("idx_query"), p("idx_score"), p("idx_select"),
+    ps = {p("hc_norm"), p("attn_prep"), p("idx_keys"), p("idx_raw"), p("idx_query"), p("idx_score"), p("idx_select"),
           p("attn_step"), p("attn_short"), p("attn_batch"), p("gdn_step"), p("ple_gate"), p("ple_add")};
     pf = {p("pf_embed"), p("pf_rows"), p("pf_score"), p("pf_dot"), p("pf_hcact"), p("pf_hcmix"), p("pf_conv"), p("pf_ring"),
           p("pf_gdn"), p("pf_gnorm"), p("pf_glu"), p("pf_sort"), p("pf_xglu"), p("pf_xdown"), p("pf_moesum")};
@@ -191,4 +195,11 @@ void Model::loadPipelines() {
     pHidden = p("hidden_push");
     pArgPart = p("argmax_part");
     pArgPick = p("argmax_pick");
+    pAnePut = p("ane_put");
+    pAneGet = p("ane_get");
+    pAnePutGates = p("ane_put_gates");
+    pAneGetGates = p("ane_get_gates");
+    pAneNorm = p("ane_norm");
+    pAneStream = p("ane_put_stream");
+    pAneAdd = p("ane_add");
 }

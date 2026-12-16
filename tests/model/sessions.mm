@@ -2,7 +2,7 @@
 // interleaved, under a tight memory budget. After every prompt the logits must
 // agree with an uncached run.
 //
-//   build/tests/sessions <model-dir> [seed] [rounds]
+//   build/tests/sessions <model-dir> [seed] [rounds] [ane]
 #include "base/simd.h"
 #include "engine/session_cache.h"
 #include "expect.h"
@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <random>
+#include <unistd.h>
 
 extern unsigned char kernels_metal[];
 extern unsigned int kernels_metal_len;
@@ -17,7 +18,7 @@ extern unsigned int kernels_metal_len;
 typedef std::vector<int> Ids;
 
 int main(int argc, char** argv) {
-    if (argc < 2) { fprintf(stderr, "usage: sessions <model-dir> [seed] [rounds]\n"); return 2; }
+    if (argc < 2) { fprintf(stderr, "usage: sessions <model-dir> [seed] [rounds] [ane]\n"); return 2; }
     std::mt19937 rng(argc > 2 ? atoi(argv[2]) : 1);
     const int rounds = argc > 3 ? atoi(argv[3]) : 25;
     auto random = [&](int a, int b) { return std::uniform_int_distribution<int>(a, b)(rng); };
@@ -25,7 +26,11 @@ int main(int argc, char** argv) {
 
     Metal::get().init((const char*)kernels_metal, kernels_metal_len);
     Model m;
-    m.load(argv[1], {.maxContext = 16384});
+    const bool ane = argc > 4;   // prefill shared with the Neural Engine
+    m.load(argv[1], {.maxContext = 16384, .ane = ane});
+    const double t0 = nowSec();
+    while (ane && !m.shared() && nowSec() - t0 < 180) { usleep(100000); m.keepResident(); }
+    EXPECT_EQ(m.shared(), ane);
     const int V = m.config().vocab;
     auto logits = [&] { return std::vector<float>(m.logits(), m.logits() + V); };
     auto maxDiff = [&](const std::vector<float>& a, const std::vector<float>& b) {

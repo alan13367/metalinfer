@@ -4,25 +4,12 @@
 #include <algorithm>
 #include <cstring>
 
-void Model::allocState() {
-    auto al = [&](size_t floats) { return MBuf(Metal::get().alloc(floats * F)); };
-    const size_t T = kChunk;
-    s.x = al(T * 8192); s.nrm = al(T * 8192); s.dn = al(T * 288); s.mxd = al(T * 2048); s.br = al(T * 2048);
-    s.idx = al(T * 8); s.sc = al(T * 8); s.sg = al(T);
-    s.slot = al(1 + kStep * 8 * 10);
-    s.ord = al(T * 8); s.inv = al(T * 8); s.task = al(3 * (256 + T)); s.args = al(6);
-    s.plE = al(T * 2048); s.mE = al(T * 2048);
-    s.mIds = al(kHidden); s.mOut = al(kStep); s.mBest = al(64);
-    s.iq = al(T * 512); s.sel = al(T * 513); s.score = al(kScores);
-    s.logits = al((size_t)kStep * cfg.vocab); s.mLog = al(cfg.vocab);
-    s.par = al(4); s.settle = al(2);
-    hidden = al((size_t)kHidden * 8192);
-    // Buffers that live only within one stage share one arena.
-    MBuf arena = al(T * 24640);
+/// Buffers that live only within one stage share one arena of T tokens.
+void Model::layoutArena(Scratch& s, MBuf arena, size_t T) {
     auto share = [&](std::initializer_list<std::pair<MBuf*, size_t>> parts) {
         size_t off = 0;
         for (auto& p : parts) { *p.first = arena.at(off * T * F); off += p.second; }
-        check(off <= 24640, "scratch arena");
+        check(off <= kArena, "scratch arena");
     };
     share({{&s.p, 12352}, {&s.gy, 4096}, {&s.q, 8192}});
     s.qkv = s.q;
@@ -30,6 +17,23 @@ void Model::allocState() {
     share({{&s.plP, 10240}, {&s.plG, 8192}});
     share({{&s.mEn, 2048}, {&s.mEp, 2048}, {&s.mHn, 8192}, {&s.mHp, 8192}});
     share({{&s.up, 8192}});
+}
+
+void Model::allocState() {
+    auto al = [&](size_t floats) { return MBuf(Metal::get().alloc(floats * F)); };
+    const size_t T = kChunk;
+    s.x = al(T * 8192); s.nrm = al(T * 8192); s.dn = al(T * 288); s.mxd = al(T * 2048); s.br = al(T * 2048);
+    s.idx = al(T * 8); s.sc = al(T * 8); s.sg = al(T);
+    s.slot = al(1 + kStep * 8 * 10);
+    s.ord = al(T * 8); s.inv = al(T * 8); s.task = al(3 * (kParts * 256 + T)); s.args = al(kParts * 6); s.rms = al(T * 4);
+    s.plE = al(T * 2048); s.mE = al(T * 2048);
+    s.mIds = al(kHidden); s.mOut = al(kStep); s.mBest = al(64);
+    s.iq = al(T * 512); s.sel = al(T * 513); s.score = al(kScores);
+    s.logits = al((size_t)kStep * cfg.vocab); s.mLog = al(cfg.vocab);
+    s.par = al(4); s.settle = al(2);
+    hidden = al((size_t)kHidden * 8192);
+    arena = al(T * kArena);
+    layoutArena(s, arena, T);
     for (int i = 0; i <= kStepInputs; i++) {
         const size_t n = i == kStepInputs ? kStep : T;
         in[i].ids = al(n + 1);

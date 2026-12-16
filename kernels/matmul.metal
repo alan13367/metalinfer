@@ -1,5 +1,5 @@
 // ============================================================================
-// Prefill path: the same stages for up to 2048 tokens at once, built on 8x8
+// Prefill path: the same stages for many tokens at once, built on 8x8
 // matrix tiles. Token counts are padded to 32 by the caller.
 // ============================================================================
 

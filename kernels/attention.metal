@@ -80,19 +80,20 @@ inline float4 rotate_half(float4 v, float4 w, uint lane, float pos, device const
     return lane < 8 ? v * c - w * s : v * c + w * s;
 }
 
-// The first min(T, 16) simdgroups store the newest raw index keys, the rest pool
-// the blocks that this pass completes. Keys of this pass are read from P.
+// Stores the newest raw index keys, min(T, 16) simdgroups.
+kernel void idx_raw(device const float* P [[buffer(0)]], device float4* Raw [[buffer(1)]], constant int& pos [[buffer(2)]],
+                    constant int& T [[buffer(3)]], TG_ARGS) {
+    const int t = T - 1 - int(tgid * nsg + sgid);
+    Raw[((pos + t) & (RAW - 1)) * 32 + lane] = ((device const float4*)(P + (size_t)t * PA + 9728))[lane];
+}
+
+// Pools the blocks that this pass completes. Its own keys are read from P, the
+// up to 3 before them from Raw, so idx_raw has to wait unless T is at most 8.
 kernel void idx_keys(device const float* P [[buffer(0)]], device const float4* Kn [[buffer(1)]],
-                     device const float* Freq [[buffer(2)]], device float4* Raw [[buffer(3)]],
+                     device const float* Freq [[buffer(2)]], device const float4* Raw [[buffer(3)]],
                      device half4* Pooled [[buffer(4)]], constant int& pos [[buffer(5)]],
                      constant int& T [[buffer(6)]], TG_ARGS) {
-    const int idx = int(tgid * nsg + sgid), nraw = min(T, 16);
-    if (idx < nraw) {
-        const int t = T - 1 - idx;
-        Raw[((pos + t) & (RAW - 1)) * 32 + lane] = ((device const float4*)(P + (size_t)t * PA + 9728))[lane];
-        return;
-    }
-    const int b = (pos >> 2) + idx - nraw;
+    const int b = (pos >> 2) + int(tgid * nsg + sgid);
     if (b * 4 + 4 > pos + T) return;
     float4 v = 0, w = 0;
     for (int i = b * 4; i < b * 4 + 4; ++i) {

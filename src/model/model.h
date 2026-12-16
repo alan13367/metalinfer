@@ -1,6 +1,7 @@
 #pragma once
 #include "model/config.h"
 #include "model/layers.h"
+#include "model/offload.h"
 #include "model/sequence.h"
 #include <atomic>
 #include <functional>
@@ -18,6 +19,7 @@ struct ModelOptions {
     int maxContext = 262144;
     bool speculate = true;   // keep the MTP draft head ready, if the model has one
     bool weights = true;     // false: leave them on disk until wake()
+    bool ane = false;        // let the Neural Engine help with prefill
 };
 
 /// The network and its live state: a position in one attached sequence.
@@ -27,7 +29,8 @@ struct ModelOptions {
 class Model {
 public:
     static constexpr int kStep = 8;       // tokens per step()
-    static constexpr int kChunk = 2048;   // tokens per prefill chunk
+    static constexpr int kChunk = 4096;   // tokens per prefill chunk
+    static constexpr int kGpuChunk = 2048;   // the same without the Neural Engine, where more gain nothing
 
     void load(const std::string& dir, const ModelOptions& options = {});
 
@@ -37,6 +40,9 @@ public:
     /// Reads the weights again if they are gone.
     void wake();
     bool awake() const { return weightsIn; }
+    /// Whether the Neural Engine helps with prefill by now: it needs a few
+    /// seconds more than the weights.
+    bool shared() const { return offload.ready(); }
 
     const ModelConfig& config() const { return cfg; }
     int maxContext() const { return maxSeq; }
@@ -85,11 +91,14 @@ public:
 
 private:
     static constexpr int kDraftVocab = 131072;   // the draft only considers the most common tokens
-    static constexpr int kPleRing = 4096; // PLE conv history (power of two, > kChunk + 9)
+    static constexpr int kPleRing = 8192; // PLE conv history (power of two, > kChunk + 9)
     static constexpr int kHidden = 512;   // hidden streams kept for the draft head (power of two)
     static constexpr int kStepInputs = 3; // in[] slot of step(); prefill uses the ones before
     static constexpr int kGrow = 32768;   // KV cache growth step, tokens
     static constexpr size_t kScores = 16 << 20;   // block scores held at once
+    static constexpr size_t kArena = 24640;       // scratch floats per token that stages share
+    static constexpr int kParts = 4;              // of a chunk shared with the Neural Engine
+    static constexpr int kMinShared = 384;        // smallest chunk worth sharing with the Neural Engine
 
     ModelConfig cfg;
     WeightStore ws;
@@ -98,7 +107,7 @@ private:
     struct { HcW mixer; QMat fcE, fcH; MBuf normE, normH; } mtp;
     std::vector<LayerW> layers;           // the MTP layer, if any, comes last
     int maxSeq = 0;
-    bool speculate = false;
+    bool speculate = false, useAne = false;
     std::atomic<bool> weightsIn{false};
 
     // --- live state: position, the recurrences at that position, and the
@@ -116,19 +125,21 @@ private:
     struct Scratch {
         MBuf x, nrm, dn, mxd, br, p, gy, q, rl, idx, sc, slot, act, sact, sg, plE, plP, plG, iq, score, sel, logits, par, settle;
         MBuf mE, mEn, mEp, mHn, mHp, mLog, mIds, mOut, mBest;
-        MBuf up, qkv, sg2, xout, shd, ord, inv, task, args;   // prefill only
+        MBuf up, qkv, sg2, xout, shd, ord, inv, task, args, rms;   // prefill only
     } s;
+    MBuf arena;
+    Offload offload;
     struct Inputs { MBuf ids, rows; } in[kStepInputs + 1];
     struct Pipes {
         Pipe proj, head, hcDown, oproj, hcUp, gdnProj, router, topk, glu, sglu, moeDown;
     } one, multi;
-    struct { Pipe hcNorm, attnPrep, idxKeys, idxQuery, idxScore, idxSelect, attnStep, attnShort, attnBatch, gdnStep, pleGate, pleAdd; } ps;
+    struct { Pipe hcNorm, attnPrep, idxKeys, idxRaw, idxQuery, idxScore, idxSelect, attnStep, attnShort, attnBatch, gdnStep, pleGate, pleAdd; } ps;
     struct {
         Pipe embed, rows, score, dot, hcAct, hcMix, conv, ring, gdn, gnorm, glu, sort, xglu, xdown, moeSum;
     } pf;
     struct Tiled { Pipe big, rest; };     // 128- and 32-token tiles of one matrix kernel
     struct { Tiled wide, up, proj, oproj, router, sglu, sdown; } qmm;
-    Pipe sharedDown, pRms, pMtpSum, pHidden, pArgPart, pArgPick;
+    Pipe sharedDown, pRms, pMtpSum, pHidden, pArgPart, pArgPick, pAnePut, pAneGet, pAnePutGates, pAneGetGates, pAneNorm, pAneStream, pAneAdd;
 
     struct Ahead { Cmd cmd; int limit = 0; } ahead[kStep + 1];   // passes encoded in advance, by width
     Cmd lastPass;
@@ -141,6 +152,7 @@ private:
     MoeW loadMoe(const std::string& prefix);
     PleW loadPle(const std::string& prefix);
     void loadPipelines();
+    static void layoutArena(Scratch& s, MBuf arena, size_t T);
     void allocState();
     void clearState();
     /// Where the table rows of history[first, first+T) are.
@@ -162,7 +174,16 @@ private:
     /// Y[T][rows] = X[T] . W; W has M rows, X and Y are padded to 32 tokens.
     void encodeTiled(Cmd& c, const Tiled& p, MBuf w, MBuf sb, MBuf x, MBuf y, int M, int xStride, int yStride, int T);
     void encodeChunkHC(Cmd& c, const HcW& h, int T, bool write);
+    void encodeChunkMix(Cmd& c, const HcW& h, int T);
+    // Parts of a layer for a chunk.
+    void encodePle(Cmd& c, int li, int T, int at, bool write);
+    void encodeMixer(Cmd& c, int li, int T, int at);
+    void encodeRouting(Cmd& c, int li, int T);
+    void encodeExperts(Cmd& c, int li);
+    void encodeExpertsOut(Cmd& c, int li, int T);
     void encodeChunk(Cmd& c, int li, int T, int at, bool write);
+    Scratch partScratch(int index, int first, int size) const;
+    void encodeShared(Cmd& c, int T);
     void encodeHidden(Cmd& c, MBuf x, Arg at, int T);
     void encodeMtp(Cmd& c, MBuf streams, MBuf next, int T, int at, bool logits);
     int encodeCatchUp(Cmd& c, int next, bool logits);

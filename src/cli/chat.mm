@@ -49,7 +49,7 @@ int runGen(const Options& o) {
     Tokenizer tk;
     tk.load(o.model);
     Model m;
-    loadModel(m, o, gp.draft > 0);
+    loadModel(m, o, gp.draft > 0, o.ane);
     SessionCache cache(m);
     if (o.chat) {   // the prompt as one user turn of the chat template
         printStats(printReply(m, cache, tk, renderPrompt(tk, {{"user", text, ""}}, o.effort), gp, o.effort != "off"));
@@ -69,7 +69,7 @@ int runChat(const Options& o) {
     Tokenizer tk;
     tk.load(o.model);
     Model m;
-    loadModel(m, o, o.gen.draft > 0);
+    loadModel(m, o, o.gen.draft > 0, o.ane);
     SessionCache cache(m);
     std::vector<ChatMsg> hist;
     printf("qwen-mlx chat, %d tokens of context. /reset clears the history, /quit exits.\n", m.maxContext());

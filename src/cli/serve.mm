@@ -7,7 +7,7 @@ int runServe(const Options& o) {
     Tokenizer tk;
     tk.load(o.model);
     Model m;
-    loadModel(m, o, o.gen.draft > 0);
+    loadModel(m, o, o.gen.draft > 0, o.ane);
     Server server(m, tk, modelName(o), o.gen, o.idleMinutes * 60);
     server.run(o.host, o.intArg(0, Settings::load().port));
     return 0;

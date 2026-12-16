@@ -44,7 +44,7 @@ static void copyRows(const std::vector<NgramRow>& rows, uint8_t* out) {
     }
 }
 
-/// A chunk's rows: about 100,000 scattered reads. The SSD needs many of them in
+/// A chunk's rows: up to 200,000 scattered reads. The SSD needs many of them in
 /// flight at once, and read() from many threads beats faulting in the mapping
 /// (cold: 0.3 s instead of 1.3 s).
 static void readRows(const std::vector<NgramRow>& rows, uint8_t* out) {

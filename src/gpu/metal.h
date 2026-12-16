@@ -1,8 +1,10 @@
 #pragma once
 #include "base/common.h"
 #include <Metal/Metal.h>
-#include <unordered_map>
+#include <functional>
 #include <initializer_list>
+#include <mutex>
+#include <unordered_map>
 #include <string>
 #include <vector>
 
@@ -35,9 +37,13 @@ struct Metal {
     id<MTLSharedEvent> event = nil;
     uint64_t eventValue = 0;
     std::unordered_map<std::string, Pipe> pipes;
+    std::mutex residentLock;   // the resident set is changed and renewed from several threads
 
     static Metal& get();
     void init(const char* kernelSource, size_t kernelLen);
+    /// After some errors macOS ignores everything else that goes to the same
+    /// queue, so an error is followed by a new one.
+    void newQueue();
     Pipe pipe(const std::string& name);
     /// Shared buffer, zero-filled, kept resident for the life of the process
     /// once wire() has run.
@@ -46,9 +52,14 @@ struct Metal {
     /// macOS unwires the memory a few seconds after the GPU goes idle and may
     /// then compress it, which makes the next pass slow. Renewing this about
     /// twice a second prevents that.
-    void holdResident() { [resident requestResidency]; }
+    void holdResident() {
+        std::lock_guard<std::mutex> lock(residentLock);
+        [resident requestResidency];
+    }
     /// Same for buffers that come and go: resident right away, until release().
     MBuf allocNow(size_t bytes);
+    /// Memory from elsewhere, which has to outlive the buffer.
+    MBuf wrap(void* p, size_t bytes);
     void release(MBuf& b);
     /// Takes these out of the resident set, and lets macOS reclaim the rest.
     void release(const std::vector<id<MTLBuffer>>& gone);
@@ -62,10 +73,16 @@ struct Cmd {
     bool dirty = false;   // dispatches since the last barrier
     uint64_t signal = 0;
     std::vector<id<MTLCommandBuffer>> parts;   // earlier command buffers of this job
+    std::function<void(id<MTLCommandBuffer>)> submit;   // commits the current one; nil: commit() does
 
     void begin();
     /// Submits what is encoded so far and continues in a new command buffer.
     void split();
+    /// Submits what is encoded so far, which sets the event once it has run.
+    void signalEvent(id<MTLSharedEvent> ev, uint64_t value);
+    /// Submits what is encoded so far. What follows, up to the next split, keeps
+    /// its place in the queue, but `submit` gets it and commits it when it may run.
+    void splitHeld(std::function<void(id<MTLCommandBuffer>)> submit);
     /// Binds `bufs` at 0..n-1 and `ints` right after them, then dispatches
     /// `groups` threadgroups of `simds` simdgroups.
     void run(Pipe p, std::initializer_list<MBuf> bufs, std::initializer_list<Arg> ints, size_t groups, int simds) {

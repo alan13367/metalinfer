@@ -4,6 +4,7 @@ A small, fast inference engine for **Qwen4-35B-A3B** on Apple Silicon, written f
 
 - No Python and no dependencies beyond macOS. It reads the MLX-format weights directly but does not use the MLX library.
 - OpenAI-compatible server with streaming, tool calls and reasoning, plus a terminal chat.
+- Prompts are processed by the GPU and the Neural Engine together, 1.3 to 1.6 times as fast as by the GPU alone.
 - Conversations stay cached, so each turn only processes the tokens that are new.
 - Speculative decoding from two sources: the model's own MTP head, and repetitions of the context, which make edits to existing code fast.
 - The 12.8 GB n-gram table is streamed from SSD and never fully loaded.
@@ -12,7 +13,7 @@ It runs this one model, [`mlx-community/Qwen4-35B-A3B-oQ4e-mtp`](https://hugging
 
 ## Requirements
 
-- An Apple Silicon Mac with 36 GB of memory or more. The model takes 22.6 GB, and a full context about 4 GB on top.
+- An Apple Silicon Mac with 36 GB of memory or more. With a full context the engine was measured at 27 GB, which leaves little for other apps on a 36 GB Mac. `--no-ane` turns the Neural Engine off, which was measured at 2 GB less.
 - macOS 15 or later, and the Xcode command line tools.
 - 33 GB of disk space for the model, preferably on the internal SSD.
 
@@ -78,13 +79,23 @@ Measured on an M4 Max (32-core GPU, 36 GB).
 | Generation, short chats | 106–127 tok/s |
 | Generation, 256k tokens of context | 100–116 tok/s |
 | Generation without speculative decoding | 80–87 tok/s |
-| Prompt processing, 2k to 7.5k tokens | 1,190–1,290 tok/s |
-| Prompt processing, 255,611 tokens | 972 tok/s (4 min 23 s) |
+| Prompt processing, 2k to 8k tokens | 1,360–1,750 tok/s |
+| Prompt processing, 16k tokens | 1,775–1,810 tok/s |
+| Prompt processing, 255,611 tokens | 1,442 tok/s (2 min 57 s) |
 | Next turn after a 256k-token prompt | first token in 0.35 s |
 
 Generation speed depends on how predictable the text is. `--draft` limits how many tokens the MTP head proposes per pass.
 
-Prompt processing slows down by about a quarter after some 10 seconds of continuous work, probably because the Mac lowers its GPU clock. The long prompt in the table includes that.
+### The Neural Engine
+
+It takes over most of the dense matrices while the GPU does attention and the experts. Generation does not use it. With `--no-ane`, the same prompts run at 1,110–1,270 tok/s (2k to 8k tokens) and 972 tok/s (255,611 tokens).
+
+- It is ready a few seconds after the model, or later the first time a model is used, because macOS has to compile its programs. Until then the GPU works alone.
+- macOS keeps the compiled programs, about 3 GB per model, in a system cache that it manages itself.
+- Prompts of fewer than 384 new tokens do not use it, because they would not get faster.
+- It rounds a little more coarsely than the GPU, see below.
+
+Prompt processing slows down after some 10 seconds of continuous work, probably because the Mac lowers its GPU clock. The long prompt in the table includes that.
 
 ## Accuracy
 
@@ -94,6 +105,14 @@ Checked against the MLX implementation at full precision (fp32), on 648 position
 |---|---|---|
 | qwen-mlx | 637 / 648 | 0.20–0.30 |
 | MLX, bf16 | 627 / 648 | 0.28–0.41 |
+
+This table is for the GPU alone. With the Neural Engine, prompts come out between the two. On another 8,192 positions of one text, also against fp32:
+
+| | Same top token | KL divergence |
+|---|---|---|
+| qwen-mlx, `--no-ane` | 98.1% | 0.0033 |
+| qwen-mlx | 97.6% | 0.0048 |
+| MLX, bf16 | 97.0% | 0.0080 |
 
 The comparison stops at 30,000 tokens. Beyond that, the check was a retrieval test: in a 255,611-token prompt, three facts hidden at 10%, 50% and 95% were all found.
 

@@ -28,6 +28,7 @@ Options Options::parse(int argc, char** argv) {
         else if (a == "--seed") o.gen.seed = strtoull(value(), nullptr, 10);
         else if (a == "--idle") o.idleMinutes = atof(value());
         else if (a == "--lazy") o.lazy = true;
+        else if (a == "--no-ane") o.ane = false;
         else if (a == "--host") o.host = value();
         else if (a.compare(0, 2, "--") == 0) die("unknown option " + a);
         else if (o.command.empty()) o.command = a;
@@ -62,6 +63,7 @@ void printUsage() {
            "  --effort E    reasoning effort: xhigh, high, low, off (--no-think)\n"
            "  --max N  --temp T  --topk K  --topp P  --seed S  --greedy   sampling\n"
            "  --draft K     most tokens the draft head proposes per pass, 1 to 7 (default 6); 0: no drafts\n"
+           "  --no-ane      read prompts with the GPU alone: 2 GB less memory, but slower\n"
            "  --idle MIN    server: free the model's memory after MIN idle minutes (default 30), 0: never\n"
            "  --lazy        server: load the model with the first request\n"
            "  --host H      server: listen on this address, not only locally; there is no authentication\n"

@@ -7,7 +7,8 @@
 
 void Model::profile(int T, int ctx) {
     // A real prompt, whose cache entries are then repeated to fill the context.
-    const int n = 2048;
+    check(T <= kGpuChunk, "prof takes at most 2048 tokens per pass");
+    const int n = kGpuChunk;
     std::vector<int> ids(n);
     for (int i = 0; i < n; i++) ids[i] = (11751 + i * 7919) % 200000;
     prefill(ids.data(), n);
