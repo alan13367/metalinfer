@@ -78,6 +78,11 @@ check("stop string", r["choices"][0]["message"]["content"].strip() == "1 2 3 4 5
 s, r = post(user("Count from 1 to 20, separated by spaces.", max_tokens=9, **quiet))
 check("max_tokens", r["usage"]["completion_tokens"] == 9 and r["choices"][0]["finish_reason"] == "length", r)
 
+# After a few equal turns the end of the reply is drafted as well; it still has to end there.
+pongs = [m for i in range(4) for m in ({"role": "user", "content": f"Ping {i}. Answer with the word pong only."}, {"role": "assistant", "content": "pong"})]
+texts = [post({"messages": pongs[:-1], "seed": i, "max_tokens": 50, **quiet})[1]["choices"][0]["message"]["content"] for i in range(5)]
+check("a drafted end token ends the reply", all(t.strip(" .!").lower() == "pong" for t in texts), texts)
+
 for name, body in (("broken JSON", "{bad"), ("no messages", {"messages": []}), ("unknown role", {"messages": [{"role": "wizard", "content": "x"}]})):
     s, r = post(body)
     check(f"400 for {name}", s == 400 and r["error"]["message"], r)

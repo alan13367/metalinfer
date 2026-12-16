@@ -18,6 +18,7 @@ GenResult generate(Model& m, SessionCache& cache, const Tokenizer& tk, const Pro
     StreamDecoder dec(tk);
     std::mt19937_64 rng(gp.seed);
     const int V = m.config().vocab, eos1 = tk.specialId("<|im_end|>"), eos2 = tk.specialId("<|endoftext|>");
+    auto ends = [&](int tok) { return tok == eos1 || tok == eos2; };
     const int maxNew = gp.maxNew > 0 ? gp.maxNew : INT_MAX;
     Drafter drafter(m, prompt.ids, gp.draft);
     auto emit = [&](int tok) {
@@ -31,7 +32,7 @@ GenResult generate(Model& m, SessionCache& cache, const Tokenizer& tk, const Pro
     // decide how many positions one pass can confirm, never what is emitted.
     int next = sampleToken(m.logits(), V, gp.sampling, rng);
     while ((int)res.ids.size() < maxNew) @autoreleasepool {
-        if (next == eos1 || next == eos2) { res.eos = true; break; }
+        if (ends(next)) { res.eos = true; break; }
         emit(next);
         const int room = std::min(maxNew - (int)res.ids.size(), m.maxContext() - m.position());
         if (room < 1 || res.stopped) break;
@@ -40,7 +41,7 @@ GenResult generate(Model& m, SessionCache& cache, const Tokenizer& tk, const Pro
         m.step(ids, 1 + k);
         int n = 1;
         next = sampleToken(m.logits(0), V, gp.sampling, rng);
-        while (n <= k && next == ids[n] && !res.stopped) {
+        while (n <= k && next == ids[n] && !ends(next) && !res.stopped) {   // a draft can be the end of the reply, too
             emit(next);
             next = sampleToken(m.logits(n++), V, gp.sampling, rng);
         }
