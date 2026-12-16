@@ -8,15 +8,16 @@
 #include <thread>
 #include <unistd.h>
 
-Server::Server(Model& m, const Tokenizer& t, std::string name, const GenParams& d, double idle)
-    : model(m), tokenizer(t), modelName(std::move(name)), defaults(d), idleSec(idle), cache(m) {}
+Server::Server(Model& m, const Tokenizer& t, std::string name, const GenParams& d, double idle, Console& con)
+    : model(m), tokenizer(t), modelName(std::move(name)), defaults(d), idleSec(idle), console(con), cache(m) {}
 
 void Server::run(const std::string& host, int port) {
     lastUse = nowSec();
     std::thread([this] { holdMemory(); }).detach();
     serveHttp(host, port, [&] {
-        printf("[serve] http://%s:%d/v1 (model %s, context %d)\n", host.c_str(), port, modelName.c_str(), model.maxContext());
-        fflush(stdout);
+        console.banner({.url = fmt("http://%s:%d/v1", host.c_str(), port), .model = modelName, .context = model.maxContext(),
+                        .memoryGB = model.awake() ? (double)[Metal::get().dev currentAllocatedSize] / 1e9 : 0, .idleSec = idleSec,
+                        .open = host != "localhost" && host != "::1" && host.compare(0, 4, "127.") != 0});
     }, [this](HttpConnection& c) { @autoreleasepool { handle(c); } });
 }
 
@@ -28,7 +29,7 @@ void Server::holdMemory() {
         turns.acquire([] { return true; });
         if (idle()) {   // no request came first
             model.sleep();
-            fprintf(stderr, "[serve] idle, weights freed\n");
+            console.note("idle, weights freed");
         }
         turns.release();
     }
@@ -54,10 +55,12 @@ void Server::chat(HttpConnection& c, const std::string& body) {
         request = ChatRequest::parse(body, defaults);
         prompt = renderPrompt(tokenizer, request.messages, request.effort, &request.tools);
     } catch (const std::exception& e) {
+        console.rejected(e.what());
         c.respond(400, errorJson(400, e.what()));
         return;
     }
     if ((int)prompt.ids.size() >= model.maxContext()) {
+        console.rejected("the prompt has " + grouped((long long)prompt.ids.size()) + " tokens, the context " + grouped(model.maxContext()));
         // Agents look for this wording to decide that they have to shorten the conversation.
         c.respond(400, errorJson(400, fmt("This model's maximum context length is %d tokens. However, your messages resulted in %zu tokens. "
                                           "Please reduce the length of the messages.", model.maxContext(), prompt.ids.size()), "context_length_exceeded"));
@@ -67,59 +70,73 @@ void Server::chat(HttpConnection& c, const std::string& body) {
     const std::unique_ptr<ChatReply> reply = ChatReply::create(c, modelName, request.stream, request.includeUsage);
     StopFilter stop(request.stop);
     ChatUsage usage;
-    auto content = [&](const std::string& text) { if (text.size()) reply->content(text); };
+    auto content = [&](const std::string& text) {
+        if (text.empty()) return;
+        console.writing();
+        reply->content(text);
+    };
     ReplyParser parser(ReplyTokens(tokenizer), request.effort != "off", &request.tools);
     parser.onReasoning = [&](const std::string& text) { reply->reasoning(text); };
     parser.onContent = [&](const std::string& text) { content(stop.push(text)); };
-    parser.onCall = [&](int index, const std::string& id, const std::string& name) { reply->call(index, id, name); };
+    parser.onCall = [&](int index, const std::string& id, const std::string& name) {
+        console.calling(name);
+        reply->call(index, id, name);
+    };
     parser.onArgs = [&](int index, const std::string& json) { if (json.size()) reply->arguments(index, json); };
     GenHooks on;
     double checked = nowSec();
     on.token = [&](int token, const std::string& text) {
         usage.reasoning += parser.thinking();
         parser.feed(token, text);
+        if (token >= 0) console.token(parser.thinking());
         if (nowSec() - checked > 1) {
             checked = nowSec();
             reply->alive();
         }
         return !reply->gone() && !stop.hit();
     };
-    on.progress = [&](int, int) { return reply->alive(); };
+    on.progress = [&](int done, int total) {
+        console.progress(done, total);
+        return !done || reply->alive();
+    };
 
-    if (!turns.acquire([&] { return reply->alive(); })) return;
+    console.waiting++;
+    const bool turn = turns.acquire([&] { return reply->alive(); });
+    console.waiting--;
+    if (!turn) return;
     GenResult g;
     std::string error;
+    const char* reason = "cancelled";
     id<NSObject> awake = [[NSProcessInfo processInfo] beginActivityWithOptions:NSActivityUserInitiated reason:@"generating"];
     try {
         if (!model.awake()) {
             const double t0 = nowSec();
+            console.loading();
             model.wake();
-            fprintf(stderr, "[serve] weights loaded in %.1fs\n", nowSec() - t0);
+            console.note(fmt("weights loaded in %.1fs", nowSec() - t0));
         }
+        console.reading((int)prompt.ids.size());
         g = generate(model, cache, tokenizer, prompt, request.params, on);
+        if (!reply->gone()) {
+            parser.end();
+            content(stop.finish());
+            reason = stop.hit() ? "stop" : !g.eos ? "length" : parser.calls() ? "tool_calls" : "stop";
+        }
     } catch (const std::exception& e) {
         error = e.what();
         cache.dropLive();
     }
     [[NSProcessInfo processInfo] endActivity:awake];
     lastUse = nowSec();
+    // Before the next request has its turn, and the console with it.
+    if (error.size()) console.failed(error);
+    else console.finished({.prompt = g.prompt, .cached = g.cached, .fresh = g.fresh, .completion = (int)g.ids.size(),
+                           .prefillSec = g.prefillSec, .decodeSec = g.decodeSec, .reason = reason});
     turns.release();
 
-    if (error.size()) {
-        fprintf(stderr, "[serve] error: %s\n", error.c_str());
-        reply->fail(error);
-        return;
-    }
-    const char* reason = "cancelled";
-    if (!reply->gone()) {
-        parser.end();
-        content(stop.finish());
-        reason = stop.hit() ? "stop" : !g.eos ? "length" : parser.calls() ? "tool_calls" : "stop";
-    }
+    if (error.size()) { reply->fail(error); return; }
     usage.prompt = g.prompt;
     usage.cached = g.cached;
     usage.completion = (int)g.ids.size();
     if (!reply->gone()) reply->finish(reason, usage);
-    fprintf(stderr, "[serve] prompt %d (%d cached, %d new in %.1fs = %.0f tok/s) | %d tok in %.1fs = %.0f tok/s | %s\n", g.prompt, g.cached, g.fresh,
-            g.prefillSec, g.fresh / std::max(1e-9, g.prefillSec), usage.completion, g.decodeSec, usage.completion / std::max(1e-9, g.decodeSec), reason);
 }

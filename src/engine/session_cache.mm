@@ -74,6 +74,7 @@ SessionCache::Start SessionCache::start(const std::vector<int>& prompt, std::vec
         return *b;
     };
     if (progress) h.progress = [&](int at) { return progress(at - from, N - from); };
+    if (progress) progress(0, N - from);
     Start r;
     r.reused = from;
     r.ok = m.prefill(prompt.data() + from, N - from, &h);

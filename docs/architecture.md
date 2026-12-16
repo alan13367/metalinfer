@@ -21,7 +21,7 @@ base/                errors, files, JSON, SIMD helpers
 | `model/` | `load` reads the checkpoint · `state` buffers and snapshots · `inputs` embeddings and n-gram rows · `prefill` chunks of up to 4096 tokens · `offload` the part of prefill that runs on the Neural Engine · `step` passes of 1 to 8 tokens · `draft` the MTP head · `sequence` the KV cache of one conversation · `profile` time per kernel |
 | `engine/` | `session_cache` reuse between requests · `generate` the generation loop · `drafter` chooses the tokens to check · `repeat_finder` · `sampler` |
 | `cli/` | `models` finds and names models · `settings` the default model and port · `service` the launchd agent · `launch` runs a coding agent on the server |
-| `server/` | `http` transport · `chat_request` and `chat_reply` the two directions of the protocol · `server` puts them together · `turn_queue`, `stop_filter` |
+| `server/` | `http` transport · `chat_request` and `chat_reply` the two directions of the protocol · `server` puts them together · `console` what the terminal shows · `turn_queue`, `stop_filter` |
 | `kernels/` | one file per building block, each with its step kernels first and its prefill kernels after. They are joined in the order the Makefile lists, embedded in the binary and compiled at startup. |
 
 ## Two paths through the model

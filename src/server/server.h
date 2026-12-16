@@ -1,6 +1,7 @@
 #pragma once
 #include "engine/generate.h"
 #include "server/chat_request.h"
+#include "server/console.h"
 #include "server/http.h"
 #include "server/turn_queue.h"
 #include <atomic>
@@ -13,7 +14,7 @@ public:
     /// `defaults` applies to what a request leaves open.
     /// After `idleSec` without a request the weights leave memory until the next
     /// one; 0 keeps them.
-    Server(Model& model, const Tokenizer& tokenizer, std::string modelName, const GenParams& defaults, double idleSec);
+    Server(Model& model, const Tokenizer& tokenizer, std::string modelName, const GenParams& defaults, double idleSec, Console& console);
 
     /// Serves until the process ends.
     void run(const std::string& host, int port);
@@ -24,6 +25,7 @@ private:
     const std::string modelName;
     const GenParams defaults;
     const double idleSec;
+    Console& console;
     SessionCache cache;
     TurnQueue turns;
     std::atomic<double> lastUse{0};

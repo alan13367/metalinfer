@@ -62,6 +62,10 @@ qwen-mlx chat --model swift   # only this time
 
 Models are found in `~/Models`, in LM Studio's folder and in the Hugging Face cache. `--model` and `$QWEN_MLX_MODEL` also take a directory. A running service keeps its model until you start it again.
 
+### What the server shows
+
+In a terminal, `qwen-mlx serve` shows the request it is working on, one line for each finished one, and the averages while it waits. **PP** is the speed of reading the prompt, without the cached part, and **GEN** the speed of writing the reply. The text of conversations is never shown. The service writes the same numbers to its log as plain lines. `NO_COLOR=1` turns the colours off.
+
 ### Server notes
 
 - **There is no authentication.** The server only listens on localhost unless you pass `--host`.
