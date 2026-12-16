@@ -111,7 +111,7 @@ void startService(const Options& o, int port) {
 
 int runService(const Options& o) {
     const std::string what = o.args.empty() ? "status" : o.args[0];
-    const int port = o.intArg(1, Settings::load().port);
+    const int port = o.portArg(1, Settings::load().port);
     if (what == "start") {
         startService(o, port);
         printf("running at http://localhost:%d/v1, now and after every login\n", port);

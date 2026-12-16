@@ -30,10 +30,14 @@ Options Options::parse(int argc, char** argv) {
         else if (a == "--lazy") o.lazy = true;
         else if (a == "--no-ane") o.ane = false;
         else if (a == "--host") o.host = value();
+        else if (a == "--port") {
+            o.port = atoi(value());
+            check(o.port > 0 && o.port < 65536, "--port takes 1 to 65535");
+        }
         else if (a.compare(0, 2, "--") == 0) die("unknown option " + a);
         else if (o.command.empty()) o.command = a;
         else o.args.push_back(a);
-        if (a.compare(0, 2, "--") == 0 && a != "--model" && !(o.command == "launch" && !o.args.empty()))
+        if (a.compare(0, 2, "--") == 0 && a != "--model" && a != "--port" && !(o.command == "launch" && !o.args.empty()))
             o.given.insert(o.given.end(), argv + first, argv + i + 1);
     }
     if (o.command.empty()) o.command = "help";
@@ -66,6 +70,7 @@ void printUsage() {
            "  --no-ane      read prompts with the GPU alone: 2 GB less memory, but slower\n"
            "  --idle MIN    server: free the model's memory after MIN idle minutes (default 30), 0: never\n"
            "  --lazy        server: load the model with the first request\n"
+           "  --port N      server, service, launch: the port (default 8080, or the last one of the service)\n"
            "  --host H      server: listen on this address, not only locally; there is no authentication\n"
            "\n"
            "For work on the engine:\n"

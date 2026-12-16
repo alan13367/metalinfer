@@ -41,12 +41,14 @@ This starts the server in the background if it is not running, and points the ag
 The service can also be controlled directly:
 
 ```sh
-qwen-mlx service start [port]     # also starts it after every login; default port 8080
+qwen-mlx service start            # also starts it after every login
 qwen-mlx service status
 qwen-mlx service stop             # also ends the start at login
 ```
 
 It loads the model with the first request, which takes about 6 seconds, and frees that memory after 30 minutes without one. Conversations stay cached meanwhile, so the next message only waits for the model. `--idle MIN` changes the time, and `--idle 0` keeps the model loaded. The other server options work here too, for example `--ctx`.
+
+The port is 8080. `--port N` changes it for `serve`, `service start` and `launch`; the service's port is remembered.
 
 To run the server in a terminal instead, use `qwen-mlx serve`. For any other client, the API is at `http://localhost:8080/v1`; it accepts any model name and API key.
 

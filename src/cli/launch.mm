@@ -59,7 +59,7 @@ int runLaunch(const Options& o) {
     auto setup = agent == "opencode" ? opencode : agent == "qwen" ? qwenCode : agent == "pi" ? pi : nullptr;
     check(setup != nullptr, "usage: qwen-mlx launch opencode|qwen|pi [arguments for it]");
 
-    const int port = Settings::load().port;
+    const int port = o.port ? o.port : Settings::load().port;
     ServerInfo server = probeServer(port);
     const bool otherModel = server.running && o.model.size() && std::filesystem::path(resolveModel(o.model)).filename() != server.model;
     if (!server.running || otherModel) {

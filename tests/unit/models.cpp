@@ -73,6 +73,16 @@ int main() {
     EXPECT_EQ(o.model, "swift");
     EXPECT_EQ((int)o.given.size(), 2);   // passed on to the server
     EXPECT_EQ(o.intArg(1, 0), 9001);
+    EXPECT_EQ(o.portArg(1, 0), 9001);
+    o = parse({"service", "start", "--port", "9002", "--idle", "5"});
+    EXPECT_EQ(o.portArg(1, 0), 9002);
+    EXPECT_EQ((int)o.given.size(), 2);   // the service passes the port itself
+    o = parse({"launch", "--port", "9003", "pi", "--port", "1"});
+    EXPECT_EQ(o.port, 9003);
+    EXPECT_EQ((int)o.args.size(), 3);
+    EXPECT_EQ(parse({"serve"}).portArg(0, 8080), 8080);
+    EXPECT_EQ(failure([] { parse({"serve", "--port", "0"}); }).empty(), false);
+    EXPECT_EQ(failure([] { parse({"serve", "--port", "65536"}); }).empty(), false);
     EXPECT_EQ(failure([] { parse({"serve", "--draft", "9"}); }).empty(), false);
 
     fs::remove_all(home);

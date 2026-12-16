@@ -9,6 +9,6 @@ int runServe(const Options& o) {
     Model m;
     loadModel(m, o, o.gen.draft > 0, o.ane);
     Server server(m, tk, modelName(o), o.gen, o.idleMinutes * 60);
-    server.run(o.host, o.intArg(0, Settings::load().port));
+    server.run(o.host, o.portArg(0, Settings::load().port));
     return 0;
 }
