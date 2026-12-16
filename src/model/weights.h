@@ -56,6 +56,8 @@ public:
     /// Executes the queued copies from several threads. After this the mapping
     /// only serves single rows of the n-gram table.
     void run(int nThreads = 12);
+    /// Frees every buffer handed out so far. The files stay open.
+    void release();
 
 private:
     struct Shard {
@@ -77,6 +79,7 @@ private:
     std::vector<Job> jobs;
     id<MTLBuffer> arena = nil;   // small tensors share buffers
     size_t arenaUsed = 0;
+    std::vector<id<MTLBuffer>> buffers;   // all of them, arenas included
 
     MBuf alloc(size_t bytes);
 };

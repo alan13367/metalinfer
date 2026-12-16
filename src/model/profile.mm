@@ -19,11 +19,20 @@ void Model::profile(int T, int ctx) {
         };
         tile(seq->k[li], Sequence::kVec); tile(seq->v[li], Sequence::kVec); tile(seq->pool[li], Sequence::kPool);
     }
+    if (T <= kStep) readInputs(in[kStepInputs], n / 2, T);
     pos = ctx;
-    setPassArgs(std::min(T, kStep), false);
+    replays = 1;
+    setPassArgs();
     double sum = 0;
     auto timeOf = [&](Pipe only) {
         double best = 1e9;
+        if (only) {   // leaves real routing tables for the expert kernels
+            Cmd c;
+            c.begin();
+            if (T > kStep) for (int li = 0; li < cfg.nLayers; li++) encodeChunk(c, li, T, pos, li > 0);
+            else encodeStep(c, T, pos + T, true);
+            c.wait();
+        }
         for (int r = 0; r < (T > kStep ? 2 : 8); r++) {
             Cmd c;
             c.only = only;

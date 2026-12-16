@@ -61,7 +61,7 @@ void Model::encodeChunk(Cmd& c, int li, int T, int at, bool write) {
         c.barrier();
         c.bind(pf.ring, {s.p, gdnRing[li]}, {at, T});
         c.threads(pf.ring, 8192, 3, 256);
-        c.run(pf.gdn, {s.qkv, s.p, gdnState[li].at(gdnCur * kGdnSlot * F), L.gdn.aExp, L.gdn.dt, s.gy}, {T}, 32, 16);
+        c.run(pf.gdn, {s.qkv, s.p, gdnState[li], L.gdn.aExp, L.gdn.dt, s.gy}, {T}, 32, 16);
         c.barrier();
         c.run(pf.gnorm, {s.gy, s.p, L.gdn.normW}, {}, (size_t)T * 8, 4);
         c.barrier();
@@ -75,7 +75,7 @@ void Model::encodeChunk(Cmd& c, int li, int T, int at, bool write) {
     encodeTiled(c, qmm.sglu, m.sglu.w, m.sglu.sb, s.mxd, s.sg2, 1024, 2048, 1024, T);
     c.run(pf.dot, {m.sgate.w, m.sgate.sb, s.mxd, s.sg}, {}, T, 1);
     c.barrier();
-    c.run(ps.topk, {s.rl, s.idx, s.sc}, {}, T, 1);
+    c.run(one.topk, {s.rl, s.idx, s.sc}, {}, T, 1);
     c.bind(pf.glu, {s.sg2, s.sact}, {});
     c.threads(pf.glu, (size_t)T * 512, 1, 256);
     c.barrier();
@@ -116,7 +116,7 @@ bool Model::prefill(const int* ids, int n, const PrefillHooks* hooks) {
     std::future<void> reading;
     auto start = [&](size_t i, int first) {
         if (i < ends.size() && ends[i] - first > kStep)
-            reading = std::async(std::launch::async, [this, i, first, T = ends[i] - first] { chunkInputs(i % 3, first, T); });
+            reading = std::async(std::launch::async, [this, i, first, T = ends[i] - first] { readInputs(in[i % 3], first, T); });
     };
     start(0, pos);
     for (size_t i = 0; i < ends.size() && ok; i++) {
@@ -129,40 +129,35 @@ bool Model::prefill(const int* ids, int n, const PrefillHooks* hooks) {
         if (T <= kStep) {
             if (busy) running.wait();
             busy = false;
-            hostInputs(T);
-            for (int t = 0; t < pairs; t++) embedding(seq->history[pos + t + 1], (float*)s.mE.host() + (size_t)t * 2048);
-            setPassArgs(T, false);
+            readInputs(in[kStepInputs], pos, T);
+            setPassArgs();
             c.begin();
             encodeStep(c, T, pos + T, false);
+            c.barrier();
+            replays = T;
+            replaySlot ^= 1;
+            encodeSettle(c);
             start(i + 1, ends[i]);
         } else {
             reading.get();
             start(i + 1, ends[i]);
             c.begin();
-            c.bind(pf.embed, {embed.w, embed.sb, in[i % 3].ids, s.x}, {4});
-            c.threads(pf.embed, 512, T, 256);
-            c.bind(pf.rows, {in[i % 3].rows, s.plE}, {});
-            c.threads(pf.rows, 32, (size_t)T * 16, 256);
-            c.barrier();
+            encodeSettle(c);
+            encodeInputs(c, in[i % 3], T);
             for (int li = 0; li < cfg.nLayers; li++) {
                 encodeChunk(c, li, T, pos, li > 0);
                 if (li % 8 == 7) c.split();   // let the GPU start early
             }
             encodeChunkHC(c, mixer, T, true);
             if (last) encodeMul(c, kHead, lmHead, s.mxd.at((size_t)(T - 1) * 2048 * F), s.logits, 1, cfg.vocab);
-            if (pairs) {
-                c.bind(pf.embed, {embed.w, embed.sb, in[i % 3].ids.at(4), s.mE}, {1});
-                c.threads(pf.embed, 512, pairs, 256);
-            }
         }
         c.barrier();
         if (speculate && last) {
-            c.bind(pCopy, {s.x.at((size_t)(T - 1) * 8192 * F), hPrev}, {});
-            c.threads(pCopy, 2048, 1, 256);
+            encodeHidden(c, s.x.at((size_t)(T - 1) * 8192 * F), pos + T - 1, 1);
             c.barrier();
-            mtpH = hPrev;
         }
-        if (pairs) encodeMtp(c, s.x, pairs, pos, false);
+        if (pairs) encodeMtp(c, s.x, in[T <= kStep ? kStepInputs : i % 3].ids.at(sizeof(int)), pairs, pos, false);
+        mtpPos = pos + pairs;
         if (hooks && hooks->snapshot) {
             MBuf blob = hooks->snapshot(ends[i]);
             if (blob.valid()) encodeState(c, blob, ends[i], true);
@@ -175,7 +170,6 @@ bool Model::prefill(const int* ids, int n, const PrefillHooks* hooks) {
         running = c;
         busy = true;
         pos = ends[i];
-        mtpPending = speculate && last ? 1 : 0;
     }
     if (reading.valid()) reading.get();
     running.wait();

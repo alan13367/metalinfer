@@ -1,4 +1,5 @@
 #include "engine/generate.h"
+#include "engine/drafter.h"
 #include <algorithm>
 #include <climits>
 #include <random>
@@ -18,8 +19,10 @@ GenResult generate(Model& m, SessionCache& cache, const Tokenizer& tk, const Pro
     std::mt19937_64 rng(gp.seed);
     const int V = m.config().vocab, eos1 = tk.specialId("<|im_end|>"), eos2 = tk.specialId("<|endoftext|>");
     const int maxNew = gp.maxNew > 0 ? gp.maxNew : INT_MAX;
+    Drafter drafter(m, prompt.ids, gp.draft);
     auto emit = [&](int tok) {
         res.ids.push_back(tok);
+        drafter.emitted(tok);
         std::string piece = dec.push(tok);
         res.text += piece;
         if (on.token && !on.token(tok, piece)) res.stopped = true;
@@ -33,7 +36,7 @@ GenResult generate(Model& m, SessionCache& cache, const Tokenizer& tk, const Pro
         const int room = std::min(maxNew - (int)res.ids.size(), m.maxContext() - m.position());
         if (room < 1 || res.stopped) break;
         int ids[Model::kStep] = {next};
-        const int k = m.draft(next, ids + 1, std::min(gp.draft, std::min(Model::kStep, room) - 1));
+        const int k = drafter.propose(ids + 1, std::min(Model::kStep, room) - 1);
         m.step(ids, 1 + k);
         int n = 1;
         next = sampleToken(m.logits(0), V, gp.sampling, rng);
@@ -42,9 +45,11 @@ GenResult generate(Model& m, SessionCache& cache, const Tokenizer& tk, const Pro
             next = sampleToken(m.logits(n++), V, gp.sampling, rng);
         }
         m.commit(n);
+        drafter.result(n - 1);
         res.passes++;
         res.drafted += k;
         res.accepted += n - 1;
+        res.copied = drafter.repeats.accepted;
         if (res.stopped) break;
     }
     res.decodeSec = nowSec() - t0;

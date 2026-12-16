@@ -2,6 +2,7 @@
 #include "model/config.h"
 #include "model/layers.h"
 #include "model/sequence.h"
+#include <atomic>
 #include <functional>
 #include <string>
 #include <vector>
@@ -16,6 +17,7 @@ struct PrefillHooks {
 struct ModelOptions {
     int maxContext = 262144;
     bool speculate = true;   // keep the MTP draft head ready, if the model has one
+    bool weights = true;     // false: leave them on disk until wake()
 };
 
 /// The network and its live state: a position in one attached sequence.
@@ -24,10 +26,17 @@ struct ModelOptions {
 /// and commit(), a few at a time with the option to take the last ones back.
 class Model {
 public:
-    static constexpr int kStep = 4;       // tokens per step()
+    static constexpr int kStep = 8;       // tokens per step()
     static constexpr int kChunk = 2048;   // tokens per prefill chunk
 
     void load(const std::string& dir, const ModelOptions& options = {});
+
+    /// Frees the weights, 20 GB, and keeps every sequence. Nothing but wake()
+    /// and destruction may follow while they are gone.
+    void sleep();
+    /// Reads the weights again if they are gone.
+    void wake();
+    bool awake() const { return weightsIn; }
 
     const ModelConfig& config() const { return cfg; }
     int maxContext() const { return maxSeq; }
@@ -54,8 +63,8 @@ public:
     /// Appends n tokens. Afterwards logits() holds the last token's logits.
     /// False if a hook stopped it; `pos` then says how far it got.
     bool prefill(const int* ids, int n, const PrefillHooks* hooks = nullptr);
-    /// Appends T <= kStep tokens, logits for all of them. The GDN state after
-    /// each token is kept until commit() picks how many were accepted.
+    /// Appends T <= kStep tokens, logits for all of them. Then commit()
+    /// keeps the first `accepted` ones and takes the rest back.
     void step(const int* ids, int T);
     void commit(int accepted);
     /// Proposes up to k tokens to follow `next`, the token sampled from the
@@ -66,18 +75,19 @@ public:
 
     /// Keeps macOS from reclaiming the model's memory while it is idle, for a
     /// moment; call it about twice a second. Safe from any thread.
-    void keepResident() { Metal::get().holdResident(); }
+    void keepResident() { if (weightsIn) Metal::get().holdResident(); }
 
     /// Prints GPU time per kernel for one pass of T tokens after ctx others.
     void profile(int T, int ctx);
 
     /// Seconds spent since the caller last cleared them.
-    struct Times { double step = 0, draft = 0, host = 0; } times;
+    struct Times { double step = 0, gpu = 0, draft = 0, host = 0; } times;
 
 private:
     static constexpr int kDraftVocab = 131072;   // the draft only considers the most common tokens
     static constexpr int kPleRing = 4096; // PLE conv history (power of two, > kChunk + 9)
-    static constexpr int kSlots = kStep + 1;
+    static constexpr int kHidden = 512;   // hidden streams kept for the draft head (power of two)
+    static constexpr int kStepInputs = 3; // in[] slot of step(); prefill uses the ones before
     static constexpr int kGrow = 32768;   // KV cache growth step, tokens
     static constexpr size_t kScores = 16 << 20;   // block scores held at once
 
@@ -89,38 +99,39 @@ private:
     std::vector<LayerW> layers;           // the MTP layer, if any, comes last
     int maxSeq = 0;
     bool speculate = false;
+    std::atomic<bool> weightsIn{false};
 
     // --- live state: position, the recurrences at that position, and the
     // sequence whose KV cache is attached.
     Sequence own;                              // used unless attach() picks another
     Sequence* seq = &own;
     int pos = 0;
-    int gdnCur = 0;                       // live GDN state slot
-    std::vector<MBuf> gdnState, gdnRing, idxRaw;
+    int replays = 0, replaySlot = 0;      // accepted updates gdnState does not have yet
+    std::vector<MBuf> gdnState, gdnReplay, gdnRing, idxRaw;
     MBuf pleRing, ropeFreq;
-    int mtpPending = 0;                   // hidden states the draft head has not seen
-    MBuf mtpH, hPrev;                     // where they are
+    int mtpPos = 0;                       // positions the draft head has seen
+    MBuf hidden;                          // ring of final hidden streams
     int stepT = 0;                        // tokens of the uncommitted step()
 
     struct Scratch {
-        MBuf x, nrm, dn, mxd, br, p, gy, q, rl, idx, sc, act, sact, sg, plE, plP, plG, iq, score, sel, logits, par;
-        MBuf mE, mEn, mEp, mHn, mHp, mLog;
+        MBuf x, nrm, dn, mxd, br, p, gy, q, rl, idx, sc, slot, act, sact, sg, plE, plP, plG, iq, score, sel, logits, par, settle;
+        MBuf mE, mEn, mEp, mHn, mHp, mLog, mIds, mOut, mBest;
         MBuf up, qkv, sg2, xout, shd, ord, inv, task, args;   // prefill only
     } s;
-    struct { MBuf ids, rows; } in[3];     // prefill inputs of the chunks in flight
+    struct Inputs { MBuf ids, rows; } in[kStepInputs + 1];
     struct Pipes {
-        Pipe proj, one, head, hcDown, oproj, hcUp, gdnProj, gdnStep, router;
-    } pt[kStep + 1];
-    struct { Pipe hcNorm, attnPrep, idxKeys, idxQuery, idxScore, idxSelect, attnStep, attnShort, attnBatch, topk, glu, sglu, moeDown, pleGate, pleAdd; } ps;
+        Pipe proj, head, hcDown, oproj, hcUp, gdnProj, router, topk, glu, sglu, moeDown;
+    } one, multi;
+    struct { Pipe hcNorm, attnPrep, idxKeys, idxQuery, idxScore, idxSelect, attnStep, attnShort, attnBatch, gdnStep, pleGate, pleAdd; } ps;
     struct {
         Pipe embed, rows, score, dot, hcAct, hcMix, conv, ring, gdn, gnorm, glu, sort, xglu, xdown, moeSum;
     } pf;
     struct Tiled { Pipe big, rest; };     // 128- and 32-token tiles of one matrix kernel
     struct { Tiled wide, up, proj, oproj, router, sglu, sdown; } qmm;
-    Pipe pRms, pMtpSum, pCopy;
+    Pipe sharedDown, pRms, pMtpSum, pHidden, pArgPart, pArgPick;
 
-    Cmd ahead;                            // next fused pass, encoded in advance
-    int aheadT = 0, aheadLimit = 0;       // its width, and the context length it can handle
+    struct Ahead { Cmd cmd; int limit = 0; } ahead[kStep + 1];   // passes encoded in advance, by width
+    Cmd lastPass;
     double napSec[kStep + 1] = {0};       // how long step() may sleep before polling
 
     void loadWeights();
@@ -132,11 +143,10 @@ private:
     void loadPipelines();
     void allocState();
     void clearState();
-    struct NgramRow { const uint8_t *w, *s, *b; int fd; const uint8_t* base; };
-    /// Table rows of history[first, first+T), with their reads queued.
+    /// Where the table rows of history[first, first+T) are.
     void ngramRows(const PleW& pw, int first, int T, NgramRow* out) const;
-    void hostInputs(int T);
-    void chunkInputs(int slot, int first, int T);
+    void readInputs(const Inputs& to, int first, int T);
+    void encodeInputs(Cmd& c, const Inputs& from, int T);
     template <class Fn> void statePieces(int at, Fn f) const;
     void encodeState(Cmd& c, MBuf blob, int at, bool save);
     enum Mul { kProj, kHead, kDown, kOut, kGdnProj };
@@ -145,14 +155,19 @@ private:
     static bool needsSparse(int n) { return n / 4 > 512; }
     void encodeAttn(Cmd& c, int li, int T, Arg at, int limit);
     void encodeHC(Cmd& c, const HcW& h, int T, bool write);
+    void encodeMoe(Cmd& c, const MoeW& m, int T);
+    void encodeGdnStep(Cmd& c, int li, int T, MBuf replay);
+    void encodeSettle(Cmd& c);
     void encodeLayer(Cmd& c, int li, int T, Arg at, int limit, bool write);
     /// Y[T][rows] = X[T] . W; W has M rows, X and Y are padded to 32 tokens.
     void encodeTiled(Cmd& c, const Tiled& p, MBuf w, MBuf sb, MBuf x, MBuf y, int M, int xStride, int yStride, int T);
     void encodeChunkHC(Cmd& c, const HcW& h, int T, bool write);
     void encodeChunk(Cmd& c, int li, int T, int at, bool write);
-    void encodeMtp(Cmd& c, MBuf hidden, int T, int at, bool logits);
+    void encodeHidden(Cmd& c, MBuf x, Arg at, int T);
+    void encodeMtp(Cmd& c, MBuf streams, MBuf next, int T, int at, bool logits);
+    int encodeCatchUp(Cmd& c, int next, bool logits);
     void flushMtp(int next);
-    void embedding(int id, float* out) const;
     void encodeStep(Cmd& c, int T, int limit, bool allLogits);
-    void setPassArgs(int T, bool keepStates);
+    void setPassArgs();
+    void dropAhead() { for (Ahead& a : ahead) a = {}; }
 };

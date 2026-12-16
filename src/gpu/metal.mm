@@ -60,6 +60,12 @@ void Metal::release(MBuf& b) {
     b = MBuf();
 }
 
+void Metal::release(const std::vector<id<MTLBuffer>>& gone) {
+    for (id<MTLBuffer> b : gone) [resident removeAllocation:b];
+    [resident commit];
+    [resident endResidency];
+}
+
 void Metal::wire() {
     [resident commit];
     [resident requestResidency];

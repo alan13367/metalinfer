@@ -1,23 +1,12 @@
-// Host side of a pass: token embeddings and the n-gram table rows.
+// Inputs of a pass: token embeddings and the n-gram table rows.
 #include "model/model.h"
 #include "model/internal.h"
-#include "base/simd.h"
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <fcntl.h>
 #include <thread>
-
-static inline float bfAt(const uint8_t* p) { float f; bf16ToF32(p, &f, 1); return f; }
-
-void Model::embedding(int id, float* out) const {
-    check(id >= 0 && id < embed.M, "token id out of range");
-    const uint8_t* w = (const uint8_t*)embed.w.host() + (size_t)id * 2048;
-    const uint8_t* sb = (const uint8_t*)embed.sb.host() + (size_t)id * 128;
-    for (int g = 0; g < 32; g++) {
-        float sc = bfAt(sb + g * 4), bi = bfAt(sb + g * 4 + 2);
-        for (int j = 0; j < 64; j++) out[g * 64 + j] = (float)w[g * 64 + j] * sc + bi;
-    }
-}
+#include <unistd.h>
 
 void Model::ngramRows(const PleW& pw, int first, int T, NgramRow* src) const {
     const int eos = cfg.pleEos;
@@ -37,72 +26,68 @@ void Model::ngramRows(const PleW& pw, int first, int T, NgramRow* src) const {
             src[t * 16 + h] = {pw.w[sh] + r * 64, pw.s[sh] + r * 8, pw.b[sh] + r * 8, pw.fd[sh], pw.base[sh]};
         }
     }
-    // Queue all reads before the first one is touched: a cold row then costs
-    // ~9 us instead of ~110 us of serial page faults each.
-    for (int i = 0; i < T * 16; i++)
-        for (const uint8_t* p : {src[i].w, src[i].s, src[i].b}) {
-            radvisory a{(off_t)(p - src[i].base), 64};
-            fcntl(src[i].fd, F_RDADVISE, &a);
-        }
 }
 
-/// Inputs of a prefill chunk: token ids (one extra for the draft head) and the
-/// raw n-gram rows. Runs on its own thread while the GPU works on other chunks.
-void Model::chunkInputs(int slot, int first, int T) {
+/// One step's rows: all reads are queued before the first row is touched, so a
+/// cold one costs ~9 us instead of ~110 us of serial page faults.
+static void copyRows(const std::vector<NgramRow>& rows, uint8_t* out) {
+    for (const NgramRow& r : rows)
+        for (const uint8_t* p : {r.w, r.s, r.b}) {
+            radvisory a{(off_t)(p - r.base), 64};
+            fcntl(r.fd, F_RDADVISE, &a);
+        }
+    for (const NgramRow& r : rows) {
+        memcpy(out, r.w, 64);
+        memcpy(out + 64, r.s, 8);
+        memcpy(out + 72, r.b, 8);
+        out += 80;
+    }
+}
+
+/// A chunk's rows: about 100,000 scattered reads. The SSD needs many of them in
+/// flight at once, and read() from many threads beats faulting in the mapping
+/// (cold: 0.3 s instead of 1.3 s).
+static void readRows(const std::vector<NgramRow>& rows, uint8_t* out) {
+    constexpr size_t kThreads = 64;
+    std::atomic<bool> ok = true;
+    std::vector<std::thread> threads;
+    for (size_t k = 0; k < kThreads; k++)
+        threads.emplace_back([&, k] {
+            for (size_t i = rows.size() * k / kThreads; i < rows.size() * (k + 1) / kThreads; i++) {
+                const NgramRow& r = rows[i];
+                uint8_t* o = out + i * 80;
+                if (pread(r.fd, o, 64, r.w - r.base) != 64 || pread(r.fd, o + 64, 8, r.s - r.base) != 8 ||
+                    pread(r.fd, o + 72, 8, r.b - r.base) != 8) ok = false;
+            }
+        });
+    for (auto& t : threads) t.join();
+    check(ok, "cannot read the n-gram table");
+}
+
+/// Fills `to` with the inputs of T tokens of the history: their ids (and the id
+/// after them, for the draft head) and their raw n-gram rows.
+void Model::readInputs(const Inputs& to, int first, int T) {
+    const double t0 = nowSec();
     const std::vector<int>& h = seq->history;
-    int* ids = (int*)in[slot].ids.host();
+    int* ids = (int*)to.ids.host();
     for (int t = 0; t <= T; t++) {
         ids[t] = first + t < (int)h.size() ? h[first + t] : 0;
         check(ids[t] >= 0 && ids[t] < embed.M, "token id out of range");
     }
-    uint8_t* out = (uint8_t*)in[slot].rows.host();
     for (auto& L : layers) {
         if (!L.ple.on) continue;
-        const int nt = 8, per = (T + nt - 1) / nt;
-        std::vector<std::thread> th;
-        for (int a = 0; a < T; a += per)
-            th.emplace_back([&, a] {
-                const int n = std::min(per, T - a);
-                std::vector<NgramRow> src((size_t)n * 16);
-                ngramRows(L.ple, first + a, n, src.data());
-                for (size_t i = 0; i < src.size(); i++) {
-                    uint8_t* o = out + ((size_t)a * 16 + i) * 80;
-                    memcpy(o, src[i].w, 64);
-                    memcpy(o + 64, src[i].s, 8);
-                    memcpy(o + 72, src[i].b, 8);
-                }
-            });
-        for (auto& t : th) t.join();
+        std::vector<NgramRow> rows((size_t)T * 16);
+        ngramRows(L.ple, first, T, rows.data());
+        (T <= kStep ? copyRows : readRows)(rows, (uint8_t*)to.rows.host());
     }
+    if (T <= kStep) times.host += nowSec() - t0;
 }
 
-/// Inputs of a fused pass over the next T tokens of the history.
-void Model::hostInputs(int T) {
-    const double t0 = nowSec();
-    const int* ids = &seq->history[pos];
-
-    // token embedding, repeated over the 4 residual streams
-    for (int t = 0; t < T; t++) {
-        float* x = (float*)s.x.host() + (size_t)t * 8192;
-        embedding(ids[t], x);
-        for (int k = 1; k < 4; k++) memcpy(x + k * 2048, x, 2048 * F);
-    }
-
-    for (auto& L : layers) {
-        if (!L.ple.on) continue;
-        std::vector<NgramRow> src((size_t)T * 16);
-        ngramRows(L.ple, pos, T, src.data());
-        float* E = (float*)s.plE.host();
-        for (size_t n = 0; n < src.size(); n++) {
-            for (int g = 0; g < 4; g++) {
-                float sc = bfAt(src[n].s + g * 2), bi = bfAt(src[n].b + g * 2);
-                for (int j = 0; j < 16; j++) {
-                    uint8_t v = src[n].w[g * 16 + j];
-                    E[n * 128 + g * 32 + j * 2] = (float)(v & 15) * sc + bi;
-                    E[n * 128 + g * 32 + j * 2 + 1] = (float)(v >> 4) * sc + bi;
-                }
-            }
-        }
-    }
-    times.host += nowSec() - t0;
+/// Expands inputs to the residual streams s.x and the n-gram embeddings s.plE.
+void Model::encodeInputs(Cmd& c, const Inputs& from, int T) {
+    c.bind(pf.embed, {embed.w, embed.sb, from.ids, s.x}, {4});
+    c.threads(pf.embed, 512, T, 256);
+    c.bind(pf.rows, {from.rows, s.plE}, {});
+    c.threads(pf.rows, 32, (size_t)T * 16, 256);
+    c.barrier();
 }

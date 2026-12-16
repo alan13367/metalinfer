@@ -8,8 +8,8 @@
 #include <thread>
 #include <unistd.h>
 
-Server::Server(Model& m, const Tokenizer& t, std::string name, const GenParams& d)
-    : model(m), tokenizer(t), modelName(std::move(name)), defaults(d), cache(m) {}
+Server::Server(Model& m, const Tokenizer& t, std::string name, const GenParams& d, double idle)
+    : model(m), tokenizer(t), modelName(std::move(name)), defaults(d), idleSec(idle), cache(m) {}
 
 void Server::run(const std::string& host, int port) {
     lastUse = nowSec();
@@ -22,7 +22,15 @@ void Server::run(const std::string& host, int port) {
 
 void Server::holdMemory() {
     for (;; usleep(500000)) @autoreleasepool {
-        if (nowSec() - lastUse < kHoldSec) model.keepResident();
+        auto idle = [&] { return idleSec > 0 && nowSec() - lastUse > idleSec; };
+        if (!model.awake()) continue;
+        if (!idle()) { model.keepResident(); continue; }
+        turns.acquire([] { return true; });
+        if (idle()) {   // no request came first
+            model.sleep();
+            fprintf(stderr, "[serve] idle, weights freed\n");
+        }
+        turns.release();
     }
 }
 
@@ -31,7 +39,7 @@ void Server::handle(HttpConnection& c) {
     if (!c.read(r)) return;
     const std::string route = r.method + " " + (r.path.compare(0, 3, "/v1") == 0 ? r.path.substr(3) : r.path);
     if (route == "POST /chat/completions") chat(c, r.body);
-    else if (route == "GET /health") c.respond(200, "{\"status\":\"ok\"}");
+    else if (route == "GET /health") c.respond(200, fmt("{\"status\":\"ok\",\"loaded\":%s}", model.awake() ? "true" : "false"));
     else if (route == "GET /models")
         c.respond(200, "{\"object\":\"list\",\"data\":[{\"id\":" + jsonStr(modelName) +
                            fmt(",\"object\":\"model\",\"created\":0,\"owned_by\":\"qwen-mlx\",\"context_length\":%d,\"max_model_len\":%d}]}",
@@ -83,6 +91,11 @@ void Server::chat(HttpConnection& c, const std::string& body) {
     std::string error;
     id<NSObject> awake = [[NSProcessInfo processInfo] beginActivityWithOptions:NSActivityUserInitiated reason:@"generating"];
     try {
+        if (!model.awake()) {
+            const double t0 = nowSec();
+            model.wake();
+            fprintf(stderr, "[serve] weights loaded in %.1fs\n", nowSec() - t0);
+        }
         g = generate(model, cache, tokenizer, prompt, request.params, on);
     } catch (const std::exception& e) {
         error = e.what();

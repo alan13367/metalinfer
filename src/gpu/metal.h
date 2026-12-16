@@ -50,6 +50,8 @@ struct Metal {
     /// Same for buffers that come and go: resident right away, until release().
     MBuf allocNow(size_t bytes);
     void release(MBuf& b);
+    /// Takes these out of the resident set, and lets macOS reclaim the rest.
+    void release(const std::vector<id<MTLBuffer>>& gone);
 };
 
 /// Compute encoder in concurrent mode: dispatches may overlap until barrier().

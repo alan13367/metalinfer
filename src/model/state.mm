@@ -9,12 +9,14 @@ void Model::allocState() {
     const size_t T = kChunk;
     s.x = al(T * 8192); s.nrm = al(T * 8192); s.dn = al(T * 288); s.mxd = al(T * 2048); s.br = al(T * 2048);
     s.idx = al(T * 8); s.sc = al(T * 8); s.sg = al(T);
+    s.slot = al(1 + kStep * 8 * 10);
     s.ord = al(T * 8); s.inv = al(T * 8); s.task = al(3 * (256 + T)); s.args = al(6);
     s.plE = al(T * 2048); s.mE = al(T * 2048);
+    s.mIds = al(kHidden); s.mOut = al(kStep); s.mBest = al(64);
     s.iq = al(T * 512); s.sel = al(T * 513); s.score = al(kScores);
     s.logits = al((size_t)kStep * cfg.vocab); s.mLog = al(cfg.vocab);
-    s.par = al(16);
-    hPrev = al(8192);
+    s.par = al(4); s.settle = al(2);
+    hidden = al((size_t)kHidden * 8192);
     // Buffers that live only within one stage share one arena.
     MBuf arena = al(T * 24640);
     auto share = [&](std::initializer_list<std::pair<MBuf*, size_t>> parts) {
@@ -28,29 +30,31 @@ void Model::allocState() {
     share({{&s.plP, 10240}, {&s.plG, 8192}});
     share({{&s.mEn, 2048}, {&s.mEp, 2048}, {&s.mHn, 8192}, {&s.mHp, 8192}});
     share({{&s.up, 8192}});
-    for (auto& i : in) {
-        i.ids = al(T + 1);
-        i.rows = MBuf(Metal::get().alloc(T * 16 * 80));
+    for (int i = 0; i <= kStepInputs; i++) {
+        const size_t n = i == kStepInputs ? kStep : T;
+        in[i].ids = al(n + 1);
+        in[i].rows = MBuf(Metal::get().alloc(n * 16 * 80));
     }
     const size_t nl = layers.size();
-    gdnState.resize(nl); gdnRing.resize(nl); idxRaw.resize(nl);
+    gdnState.resize(nl); gdnReplay.resize(nl); gdnRing.resize(nl); idxRaw.resize(nl);
     for (size_t i = 0; i < nl; i++) {
         if (layers[i].full) idxRaw[i] = al((size_t)64 * 128);
         else {
-            gdnState[i] = al(kSlots * kGdnSlot);
-            gdnRing[i] = al((size_t)8 * 8192);
+            gdnState[i] = al(kGdnState);
+            gdnReplay[i] = al((size_t)2 * kStep * 32 * 260);
+            gdnRing[i] = al((size_t)kConvRing * 8192);
         }
     }
     pleRing = al((size_t)kPleRing * 8192);
 }
 
 void Model::clearState() {
-    gdnCur = 0;
-    mtpPending = 0;
+    replays = 0;
+    mtpPos = 0;
     for (size_t i = 0; i < layers.size(); i++) {
         if (layers[i].full) continue;
-        memset(gdnState[i].host(), 0, kGdnSlot * F);
-        memset(gdnRing[i].host(), 0, (size_t)8 * 8192 * F);
+        memset(gdnState[i].host(), 0, kGdnState * F);
+        memset(gdnRing[i].host(), 0, (size_t)kConvRing * 8192 * F);
     }
     // Only the 9 slots before position 0 are read before being written.
     memset((float*)pleRing.host() + (size_t)(kPleRing - 9) * 8192, 0, (size_t)9 * 8192 * F);
@@ -66,8 +70,9 @@ void Model::attach(Sequence* to) {
     if (seq == to) return;
     seq = to;
     pos = 0;
-    mtpPending = 0;
-    aheadT = 0;   // encoded against the other cache
+    replays = 0;
+    mtpPos = 0;
+    dropAhead();   // encoded against the other cache
 }
 
 void Model::detach(Sequence* q) {
@@ -87,7 +92,7 @@ void Model::ensure(int tokens) {
     seq->k.resize(nl); seq->v.resize(nl); seq->pool.resize(nl);
     Metal& mt = Metal::get();
     auto grow = [&](MBuf& b, size_t perToken) {   // one buffer at a time keeps the peak low
-        MBuf n = mt.allocNow((size_t)(cap + 128) * perToken);   // scoring reads whole 32-block tiles
+        MBuf n = mt.allocNow((size_t)(cap + 384) * perToken);   // passes encoded ahead score whole tiles past the end
         if (b.valid()) memcpy(n.host(), b.host(), (used + 3) / 4 * 4 * perToken);
         mt.release(b);
         b = n;
@@ -99,7 +104,7 @@ void Model::ensure(int tokens) {
         grow(seq->pool[i], Sequence::kPool);
     }
     seq->cap = cap;
-    aheadT = 0;
+    dropAhead();
 }
 
 /// Calls f(live buffer, live offset, bytes) for every piece of state at `at`.
@@ -110,8 +115,8 @@ template <class Fn> void Model::statePieces(int at, Fn f) const {
             for (int j = 1; j <= 3; j++) f(idxRaw[i], (size_t)((at - j) & 63) * 128 * F, 128 * F);
             continue;
         }
-        f(gdnState[i], gdnCur * kGdnSlot * F, kGdnSlot * F);
-        for (int j = 1; j <= 3; j++) f(gdnRing[i], ((at - j) & 7) * row, row);
+        f(gdnState[i], 0, kGdnState * F);
+        for (int j = 1; j <= 3; j++) f(gdnRing[i], ((at - j) & (kConvRing - 1)) * row, row);
     }
     for (int j = 1; j <= 9; j++) f(pleRing, ((at - j) & (kPleRing - 1)) * row, row);
 }
@@ -137,14 +142,15 @@ void Model::encodeState(Cmd& c, MBuf blob, int at, bool save) {
 void Model::save(MBuf blob) {
     Cmd c;
     c.begin();
+    encodeSettle(c);
     encodeState(c, blob, pos, true);
     c.wait();
 }
 
 void Model::restore(MBuf blob, int at) {
     check(at <= (int)seq->history.size() && at <= seq->cap, "snapshot beyond the sequence");
-    gdnCur = 0;
-    mtpPending = 0;
+    replays = 0;
+    mtpPos = at;
     pos = at;
     seq->history.resize(at);
     Cmd c;

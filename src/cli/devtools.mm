@@ -53,7 +53,7 @@ int runBench(const Options& o) {
 int runBenchGen(const Options& o) {
     // benchgen [tokens] [depth...]: real chat generations, greedy and sampled, per draft depth
     Tokenizer tk;
-    tk.load(o.modelDir);
+    tk.load(o.model);
     Model m;
     loadModel(m, o, true);
     const char* prompts[] = {
@@ -167,7 +167,7 @@ int runTokFile(const Options& o) {
     // tokfile <file> [special]: token ids of every line
     check(o.args.size() >= 1, "usage: tokfile <file> [special]");
     Tokenizer tk;
-    tk.load(o.modelDir);
+    tk.load(o.model);
     std::string data = readFile(o.args[0]);
     const bool allowSpecial = o.args.size() > 1 && o.args[1] == "special";
     size_t p = 0;

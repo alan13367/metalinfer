@@ -57,6 +57,27 @@ kernel void hc_up(device const uchar* W [[buffer(0)]], device const uint* SB [[b
     }
 }
 
+// hc_up for up to 8 tokens. One simdgroup = RB*2 output columns.
+template <int RB>
+kernel void hc_up_multi(device const uchar* W [[buffer(0)]], device const uint* SB [[buffer(1)]],
+                        device const float* Dn [[buffer(2)]], device const float* N [[buffer(3)]],
+                        device float* Y [[buffer(4)]], constant int& T [[buffer(5)]], TG_ARGS) {
+    constexpr int J = RB * 2;
+    threadgroup float part[8][RB * 8][8];
+    const int j0 = (tgid * nsg + sgid) * J;
+    simdgroup_float8x8 a[RB];
+    UNROLL for (int j = 0; j < RB; ++j) a[j] = simdgroup_float8x8(0);
+    tiles<8, 64, 256, 256, RB>(W + (size_t)j0 * 1024, SB + j0 * 16, 0, Dn, DN, lane, a);
+    UNROLL for (int j = 0; j < RB; ++j) simdgroup_store(a[j], &part[sgid][j * 8][0], 8);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (int i = lane; i < T * J; i += 32) {
+        const int t = i / J, j = i % J;
+        threadgroup const float* u = &part[sgid][j * 4][t];
+        device const float* n = N + (size_t)t * HC + j0 + j;
+        Y[t * H + j0 + j] = dot(sig(float4(u[0], u[8], u[16], u[24])), float4(n[0], n[H], n[2 * H], n[3 * H])) * 0.25f;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Prefill
 // ---------------------------------------------------------------------------
@@ -74,10 +95,5 @@ kernel void pf_hcmix(device const float4* U [[buffer(0)]], device const float* N
     Y[t * H + j] = dot(sig(U[t * H + j]), float4(n[0], n[H], n[2 * H], n[3 * H])) * 0.25f;
 }
 
-#define INST_STEP(T) \
-    INST("hc_up_t" #T, hc_up<T, 4>)
-INST_STEP(1)
-INST_STEP(2)
-INST_STEP(3)
-INST_STEP(4)
-#undef INST_STEP
+INST("hc_up_one", hc_up<1, 4>)
+INST("hc_up_multi", hc_up_multi<2>)

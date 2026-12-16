@@ -13,9 +13,9 @@
 
 static void printStats(const GenResult& g) {
     const int n = (int)g.ids.size();
-    fprintf(stderr, "\n[gen] prompt %d tok (%d cached) %.2fs (%.0f tok/s) | %d tok %.2fs (%.1f tok/s) | %.2f tok/pass, drafts accepted %d/%d%s\n",
+    fprintf(stderr, "\n[gen] prompt %d tok (%d cached) %.2fs (%.0f tok/s) | %d tok %.2fs (%.1f tok/s) | %.2f tok/pass, drafts accepted %d/%d (%d repeated)%s\n",
             g.prompt, g.cached, g.prefillSec, g.fresh / std::max(1e-9, g.prefillSec), n, g.decodeSec,
-            n / std::max(1e-9, g.decodeSec), n / std::max(1.0, (double)g.passes), g.accepted, g.drafted, g.eos ? ", eos" : "");
+            n / std::max(1e-9, g.decodeSec), n / std::max(1.0, (double)g.passes), g.accepted, g.drafted, g.copied, g.eos ? ", eos" : "");
 }
 
 /// Streams to the terminal, reasoning dimmed.
@@ -47,7 +47,7 @@ int runGen(const Options& o) {
     GenParams gp = o.gen;
     if (!gp.maxNew) gp.maxNew = 512;
     Tokenizer tk;
-    tk.load(o.modelDir);
+    tk.load(o.model);
     Model m;
     loadModel(m, o, gp.draft > 0);
     SessionCache cache(m);
@@ -67,7 +67,7 @@ int runGen(const Options& o) {
 
 int runChat(const Options& o) {
     Tokenizer tk;
-    tk.load(o.modelDir);
+    tk.load(o.model);
     Model m;
     loadModel(m, o, o.gen.draft > 0);
     SessionCache cache(m);

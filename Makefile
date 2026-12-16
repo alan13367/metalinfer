@@ -3,6 +3,7 @@ CXXFLAGS := -std=c++20 -O3 -DNDEBUG -Wall -Wextra -Isrc -MMD -MP
 OBJCFLAGS := -fobjc-arc -Wno-deprecated-declarations
 LDLIBS := -framework Metal -framework Foundation
 BUILD := build
+PREFIX ?= $(HOME)/.local
 
 # Compiled as one unit, in this order: common.metal has what the others share.
 KERNELS := $(addprefix kernels/,common.metal matvec.metal matmul.metal hyper_connection.metal \
@@ -53,9 +54,22 @@ $(BUILD)/tests/%: tests/model/%.mm $(OBJS)
 	@mkdir -p $(@D)
 	$(CXX) $(CXXFLAGS) $(OBJCFLAGS) -Itests $< $(OBJS) -o $@ $(LDLIBS)
 
+# The binary needs nothing else: the kernels are inside. It is replaced, not
+# overwritten, because a running one may be in use by the service.
+install: qwen-mlx
+	@mkdir -p "$(PREFIX)/bin"
+	@cp -f qwen-mlx "$(PREFIX)/bin/.qwen-mlx.new" && mv -f "$(PREFIX)/bin/.qwen-mlx.new" "$(PREFIX)/bin/qwen-mlx"
+	@echo "installed $(PREFIX)/bin/qwen-mlx"
+	@case ":$$PATH:" in *":$(PREFIX)/bin:"*) ;; *) echo "add $(PREFIX)/bin to your PATH to run it by name";; esac
+	@"$(PREFIX)/bin/qwen-mlx" models || true
+
+uninstall:
+	-@"$(PREFIX)/bin/qwen-mlx" service stop
+	rm -f "$(PREFIX)/bin/qwen-mlx"
+
 clean:
 	rm -rf $(BUILD) qwen-mlx
 
 -include $(shell find $(BUILD) -name '*.d' 2>/dev/null)
 
-.PHONY: all test model-tests clean
+.PHONY: all test model-tests install uninstall clean

@@ -14,6 +14,7 @@ struct GenResult {
     int prompt = 0, cached = 0, fresh = 0;       // prompt tokens: all, reused, processed
     double prefillSec = 0, decodeSec = 0;
     int passes = 0, drafted = 0, accepted = 0;   // speculative decoding counters
+    int copied = 0;                              // accepted ones that repeated the context
 };
 
 struct GenHooks {

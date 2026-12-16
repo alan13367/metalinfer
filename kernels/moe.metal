@@ -23,14 +23,10 @@ kernel void router(device const bfloat* W [[buffer(0)]], device const float* X [
     }
 }
 
-// Top-8 of 256 logits and the softmax over them. One simdgroup per token.
-kernel void topk(device const float* L [[buffer(0)]], device int* Idx [[buffer(1)]],
-                 device float* Sc [[buffer(2)]], TG_ARGS) {
-    const uint t = tgid * nsg + sgid;
+// The 8 largest of 256 values, best first. Runs on one simdgroup.
+inline void top8(device const float* L, uint lane, thread float* best, thread int* idx) {
     float v[8];
-    UNROLL for (int i = 0; i < 8; ++i) v[i] = L[t * 256 + lane * 8 + i];
-    float best[8];
-    int idx[8];
+    UNROLL for (int i = 0; i < 8; ++i) v[i] = L[lane * 8 + i];
     UNROLL for (int k = 0; k < 8; ++k) {
         float lm = v[0];
         int li = 0;
@@ -41,11 +37,24 @@ kernel void topk(device const float* L [[buffer(0)]], device int* Idx [[buffer(1
         best[k] = mx;
         idx[k] = win;
     }
-    if (lane == 0) {
-        float sum = 0, p[8];
-        UNROLL for (int k = 0; k < 8; ++k) { p[k] = exp(best[k] - best[0]); sum += p[k]; }
-        UNROLL for (int k = 0; k < 8; ++k) { Idx[t * 8 + k] = idx[k]; Sc[t * 8 + k] = p[k] / sum; }
-    }
+}
+
+inline void softmax8(thread const float* best, thread float* p) {
+    float sum = 0;
+    UNROLL for (int k = 0; k < 8; ++k) { p[k] = exp(best[k] - best[0]); sum += p[k]; }
+    UNROLL for (int k = 0; k < 8; ++k) p[k] /= sum;
+}
+
+// Top-8 of 256 logits and the softmax over them. One simdgroup per token.
+kernel void topk_one(device const float* L [[buffer(0)]], device int* Idx [[buffer(1)]],
+                 device float* Sc [[buffer(2)]], TG_ARGS) {
+    const uint t = tgid * nsg + sgid;
+    float best[8], p[8];
+    int idx[8];
+    top8(L + t * 256, lane, best, idx);
+    if (lane != 0) return;
+    softmax8(best, p);
+    UNROLL for (int k = 0; k < 8; ++k) { Idx[t * 8 + k] = idx[k]; Sc[t * 8 + k] = p[k]; }
 }
 
 // silu(gate)*up with gate/up rows interleaved: [matrix][row][gate|up].
@@ -111,6 +120,156 @@ kernel void moe_down(device const uchar* W [[buffer(0)]], device const uint* SB 
 }
 
 // ---------------------------------------------------------------------------
+// Several tokens per pass, T <= 8. Neighbouring tokens share many of their
+// experts, so each distinct expert gets a slot and its weights are read once for
+// all of its tokens.
+// Slot: [0] number of slots, then SLOT ints each: expert, its number of users,
+// and the users (tokens). The pair of slot s and its j-th user is number s*8 + j.
+// Inv: the pair of (token, rank).
+// ---------------------------------------------------------------------------
+constant int SLOT = 10;
+
+// topk() for T tokens, one simdgroup each in one threadgroup, plus the slots.
+kernel void topk_multi(device const float* L [[buffer(0)]], device int* Slot [[buffer(1)]],
+                       device int* Inv [[buffer(2)]], device float* Sc [[buffer(3)]], constant int& T [[buffer(4)]],
+                       uint sgid [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup int id[64], firstOf[64], users[64], slotOf[64];
+    float best[8], p[8];
+    int idx[8];
+    top8(L + sgid * 256, lane, best, idx);
+    if (lane == 0) {
+        softmax8(best, p);
+        UNROLL for (int k = 0; k < 8; ++k) { id[sgid * 8 + k] = idx[k]; Sc[sgid * 8 + k] = p[k]; }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Lanes k, k+8, k+16, k+24 look for the expert of this token's pair k.
+    const int i = sgid * 8 + (lane & 7), e = id[i];
+    int first = 64;
+    int2 n = 0;   // pairs with this expert: all, before this one
+    for (int j = lane >> 3; j < T * 8; j += 4)
+        if (id[j] == e) { first = min(first, j); n += int2(1, j < i); }
+    first = min(first, simd_shuffle_xor(first, 8));
+    first = min(first, simd_shuffle_xor(first, 16));
+    n += simd_shuffle_xor(n, 8);
+    n += simd_shuffle_xor(n, 16);
+    if (lane < 8) { firstOf[i] = first; users[i] = n.x; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sgid == 0) {
+        int slots = 0;
+        for (int base = 0; base < T * 8; base += 32) {
+            const int j = base + int(lane);
+            const bool lead = j < T * 8 && firstOf[j] == j;
+            const int s = slots + simd_prefix_exclusive_sum(int(lead));
+            slots += simd_sum(int(lead));
+            if (!lead) continue;
+            slotOf[j] = s;
+            Slot[1 + s * SLOT] = id[j];
+            Slot[2 + s * SLOT] = users[j];
+        }
+        if (lane == 0) Slot[0] = slots;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane >= 8) return;
+    const int s = slotOf[first];
+    Slot[3 + s * SLOT + n.y] = sgid;
+    Inv[i] = s * 8 + n.y;
+}
+
+// Matrix of one expert times the inputs of its users, two at a time. A block is
+// R rows, whose K columns are shared by SP simdgroups. GLU: inputs are the
+// tokens' in X, rows are gate/up pairs, Y[pair][512] gets the activated product.
+// Otherwise inputs are X[pair][512] and Y[pair][2048] the plain product.
+template <int K, int R, int SP, bool GLU>
+kernel void expert_multi(device const uchar* W [[buffer(0)]], device const uint* SB [[buffer(1)]],
+                         device const float* X [[buffer(2)]], device float* Y [[buffer(3)]],
+                         device const int* Slot [[buffer(4)]], TG_ARGS) {
+    typedef Row<4, 64, K / SP> Q;
+    constexpr int ROWS = GLU ? 1024 : 2048, RB = K / 2, NG = K / 64;
+    threadgroup float2 part[SP > 1 ? SP : 4][R];   // without sharing, one per simdgroup
+    const int block = SP > 1 ? tgid : tgid * nsg + sgid, col = SP > 1 ? sgid * (K / SP) : 0;
+    const int s = block / (ROWS / R), row0 = (block % (ROWS / R)) * R;
+    if (s >= Slot[0]) return;
+    device const int* slot = Slot + 1 + s * SLOT;
+    const size_t first = (size_t)slot[0] * ROWS + row0;
+    device const uchar* w = W + first * RB + col / 2;
+    device const uint* sb = SB + first * NG + (col + lane * Q::E) / 64;
+    const int n = slot[1];
+    for (int u = 0; u < n; u += 2) {
+        const bool two = u + 1 < n;
+        Q a, b;
+        a.load(X + (GLU ? slot[2 + u] * H : (s * 8 + u) * 512) + col, lane);
+        if (two) {
+            b.load(X + (GLU ? slot[3 + u] * H : (s * 8 + u + 1) * 512) + col, lane);
+            for (int r = 0; r < R; ++r) {
+                const float2 v = simd_sum(Q::eval2(a, b, w + r * RB, sb[r * NG], lane));
+                if (lane == 0) part[sgid][r] = v;
+            }
+        } else {
+            for (int r = 0; r < R; ++r) {
+                const float v = simd_sum(a.eval(w + r * RB, sb[r * NG], lane));
+                if (lane == 0) part[sgid][r].x = v;
+            }
+        }
+        if (SP > 1) threadgroup_barrier(mem_flags::mem_threadgroup);
+        else simdgroup_barrier(mem_flags::mem_threadgroup);
+        const int outs = GLU ? R / 2 : R;
+        if (sgid % SP == 0 && int(lane) < outs) {
+            float2 v = 0, g = 0;
+            UNROLL for (int i = 0; i < SP; ++i) {
+                threadgroup const float2* p = part[SP > 1 ? i : sgid];
+                if (GLU) { g += p[lane * 2]; v += p[lane * 2 + 1]; }
+                else v += p[lane];
+            }
+            if (GLU) v *= g / (1.0f + exp(-g));
+            device float* y = Y + (size_t)(s * 8 + u) * (GLU ? 512 : H) + (GLU ? row0 / 2 : row0) + lane;
+            y[0] = v.x;
+            if (two) y[GLU ? 512 : H] = v.y;
+        }
+        if (SP > 1) threadgroup_barrier(mem_flags::mem_threadgroup);
+        else simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// The shared expert's glu() for T tokens: Y[t][512].
+template <int RB, int SP>
+kernel void glu_shared_multi(device const uchar* W [[buffer(0)]], device const uint* SB [[buffer(1)]],
+                             device const float* X [[buffer(2)]], device float* Y [[buffer(3)]],
+                             constant int& T [[buffer(4)]], TG_ARGS) {
+    constexpr int R = RB * 8, KS = 2048 / SP;
+    threadgroup float part[SP][R][8];
+    const int row0 = tgid * R;
+    simdgroup_float8x8 a[RB];
+    UNROLL for (int j = 0; j < RB; ++j) a[j] = simdgroup_float8x8(0);
+    tiles<8, 128, 2048, KS, RB>(W + (size_t)row0 * 2048, SB + row0 * 16, sgid * KS, X, H, lane, a);
+    UNROLL for (int j = 0; j < RB; ++j) simdgroup_store(a[j], &part[sgid][j * 8][0], 8);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int i = sgid * 32 + lane; i < R / 2 * 8; i += nsg * 32) {
+        const int t = i % 8, r = i / 8;
+        if (t >= T) continue;
+        float2 v = 0;
+        UNROLL for (int s = 0; s < SP; ++s) v += float2(part[s][r * 2][t], part[s][r * 2 + 1][t]);
+        Y[t * 512 + row0 / 2 + r] = silu(v.x) * v.y;
+    }
+}
+
+// The shared expert's down projection for T tokens, RB*8 rows per simdgroup.
+template <int RB>
+kernel void shared_down_multi(device const uchar* W [[buffer(0)]], device const uint* SB [[buffer(1)]],
+                              device const float* X [[buffer(2)]], device float* Y [[buffer(3)]],
+                              constant int& T [[buffer(4)]], TG_ARGS) {
+    const int row0 = (tgid * nsg + sgid) * RB * 8;
+    simdgroup_float8x8 a[RB];
+    UNROLL for (int j = 0; j < RB; ++j) a[j] = simdgroup_float8x8(0);
+    tiles<8, 128, 512, 512, RB>(W + (size_t)row0 * 512, SB + row0 * 4, 0, X, 512, lane, a);
+    const int2 f = frag(lane);
+    UNROLL for (int j = 0; j < RB; ++j) {
+        const float2 v = reinterpret_cast<thread float2&>(a[j]);
+        UNROLL for (int i = 0; i < 2; ++i)
+            if (f.y + i < T) Y[(f.y + i) * H + row0 + j * 8 + f.x] = v[i];
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Prefill
 // ---------------------------------------------------------------------------
 
@@ -149,11 +308,11 @@ kernel void pf_sort(device const int* Idx [[buffer(0)]], device int* Ord [[buffe
         for (int e = 0; e < 256; ++e) {
             int c = atomic_load_explicit(&at[e], memory_order_relaxed);
             atomic_store_explicit(&at[e], o, memory_order_relaxed);
-            for (int k = 0; k < c; k += 64) Task[n++] = packed_int3(e, o + k, min(64, c - k));
+            for (int k = 0; k < c; k += 16) Task[n++] = packed_int3(e, o + k, min(16, c - k));
             o += c;
         }
-        Args[0] = n * 32; Args[1] = 1; Args[2] = 1;
-        Args[3] = n * 64; Args[4] = 1; Args[5] = 1;
+        Args[0] = n * 8; Args[1] = 1; Args[2] = 1;
+        Args[3] = n * 16; Args[4] = 1; Args[5] = 1;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (int i = tid; i < T * 8; i += nt) {
@@ -163,61 +322,55 @@ kernel void pf_sort(device const int* Idx [[buffer(0)]], device int* Ord [[buffe
     }
 }
 
-// Expert matmul for one task: up to 64 tokens x 32 rows per threadgroup, 4
-// simdgroups with 16 tokens each. GLU: inputs are gathered from X by token,
-// rows are gate/up pairs and the activated product is written. Otherwise inputs
-// are the sorted activations and the plain product is written.
+// Expert matmul for one task of up to 16 tokens. Every simdgroup works on its
+// own 32 rows and unpacks them itself: 8x8 tiles, 2 of tokens by 4 of rows (one
+// more of either runs out of registers). GLU: inputs are gathered from X by
+// token, rows are gate/up pairs and the activated product is written. Otherwise
+// inputs are the sorted activations and the plain product is written.
 template <int K, bool GLU>
 kernel void pf_expert(device const uchar* W [[buffer(0)]], device const uint* SB [[buffer(1)]],
                       device const float* X [[buffer(2)]], device float* Y [[buffer(3)]],
                       device const int* Ord [[buffer(4)]], device const packed_int3* Task [[buffer(5)]], TG_ARGS) {
-    constexpr int ROWS = GLU ? 1024 : 2048, TILES = ROWS / 32, RB = K / 2, NG = K / 64;
-    const int3 task = int3(Task[tgid / TILES]);
-    const int row0 = (tgid % TILES) * 32;
-    const int tid = sgid * 32 + lane;
-    const int first = task.y + sgid * 16, n = task.z - int(sgid) * 16;
-    threadgroup float Wt[64 * 32];
-    simdgroup_float8x8 a[2][4];
-    UNROLL for (int i = 0; i < 2; ++i) UNROLL for (int j = 0; j < 4; ++j) a[i][j] = simdgroup_float8x8(0);
+    constexpr int ROWS = GLU ? 1024 : 2048, BLOCKS = ROWS / 32, RB = K / 2, NG = K / 64;
+    const int block = tgid * nsg + sgid;
+    const int3 task = int3(Task[block / BLOCKS]);
+    const int row0 = block % BLOCKS * 32, n = task.z;
     const int2 f = frag(lane);
-    size_t xo[2];   // this lane's input elements; unused rows repeat the first token
-    UNROLL for (int i = 0; i < 2; ++i) {
-        const int o = i * 8 + f.x < n ? first + i * 8 + f.x : task.y;
-        xo[i] = (size_t)(GLU ? Ord[o] : o) * K + f.y;
+    const size_t row = (size_t)task.x * ROWS + row0 + f.x;
+    device const uchar* w = W + row * RB + f.y / 2;
+    device const uint* sb = SB + row * NG;
+    device const float* x[2][2];   // [tile][token]; missing tokens repeat the last
+    UNROLL for (int t = 0; t < 2; ++t) UNROLL for (int e = 0; e < 2; ++e) {
+        const int o = task.y + min(t * 8 + f.y + e, n - 1);
+        x[t][e] = X + (size_t)(GLU ? Ord[o] : o) * K + f.x;
     }
-    for (int c = 0; c < K; c += 64) {
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        UNROLL for (int p = 0; p < 2; ++p) {
-            const int it = tid * 2 + p, r = it / 8, cc = (it % 8) * 8;
-            const size_t row = (size_t)task.x * ROWS + row0 + r;
-            const uint sb = SB[row * NG + c / 64], q = *(device const uint*)(W + row * RB + (c + cc) / 2);
-            const float4 lo = float4(as_type<uchar4>(q & 0x0f0f0f0fu)) * sb_s(sb) + sb_b(sb);
-            const float4 hi = float4(as_type<uchar4>((q >> 4) & 0x0f0f0f0fu)) * sb_s(sb) + sb_b(sb);
-            UNROLL for (int i = 0; i < 4; ++i) {
-                Wt[(cc + i * 2) * 32 + r] = lo[i];
-                Wt[(cc + i * 2 + 1) * 32 + r] = hi[i];
+    simdgroup_float8x8 a[2][4];    // [row][token]
+    UNROLL for (int t = 0; t < 2; ++t) UNROLL for (int j = 0; j < 4; ++j) a[t][j] = simdgroup_float8x8(0);
+    for (int g = 0; g < K; g += 64) {
+        float2 c[4];
+        UNROLL for (int j = 0; j < 4; ++j) { const uint v = sb[j * 8 * NG + g / 64]; c[j] = float2(sb_s(v), sb_b(v)); }
+        UNROLL for (int k = g; k < g + 64; k += 8) {
+            simdgroup_float8x8 wt[4];
+            UNROLL for (int j = 0; j < 4; ++j) {
+                const uint q = w[j * 8 * RB + k / 2];
+                reinterpret_cast<thread float2&>(wt[j]) = float2(q & 15, q >> 4) * c[j].x + c[j].y;
             }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (n <= 0) continue;
-        for (int k = 0; k < 64; k += 8) {
-            simdgroup_float8x8 w[4];
-            UNROLL for (int j = 0; j < 4; ++j) simdgroup_load(w[j], Wt + k * 32 + j * 8, 32);
-            UNROLL for (int i = 0; i < 2; ++i) {
-                if (n <= i * 8) break;
-                float2 v = *(device const float2*)(X + xo[i] + c + k);
-                thread simdgroup_float8x8& x = reinterpret_cast<thread simdgroup_float8x8&>(v);
-                UNROLL for (int j = 0; j < 4; ++j) simdgroup_multiply_accumulate(a[i][j], x, w[j], a[i][j]);
+            UNROLL for (int t = 0; t < 2; ++t) {
+                if (t * 8 >= n) break;
+                simdgroup_float8x8 xt;
+                reinterpret_cast<thread float2&>(xt) = float2(x[t][0][k], x[t][1][k]);
+                UNROLL for (int j = 0; j < 4; ++j) simdgroup_multiply_accumulate(a[t][j], wt[j], xt, a[t][j]);
             }
         }
     }
-    UNROLL for (int i = 0; i < 2; ++i) {
-        if (i * 8 + f.x >= n) break;
-        const size_t o = first + i * 8 + f.x;
-        UNROLL for (int j = 0; j < 4; ++j) {
-            const float2 v = reinterpret_cast<thread float2&>(a[i][j]);
-            if (GLU) Y[o * 512 + (row0 + j * 8 + f.y) / 2] = silu(v.x) * v.y;
-            else *(device float2*)(Y + o * H + row0 + j * 8 + f.y) = v;
+    UNROLL for (int t = 0; t < 2; ++t) UNROLL for (int j = 0; j < 4; ++j) {
+        const float2 v = reinterpret_cast<thread float2&>(a[t][j]), up = simd_shuffle_xor(v, 2);   // up: the next row
+        const int r = row0 + j * 8 + f.x;
+        UNROLL for (int e = 0; e < 2; ++e) {
+            const int o = t * 8 + f.y + e;
+            if (o >= n) break;
+            if (!GLU) Y[(size_t)(task.y + o) * H + r] = v[e];
+            else if (!(r & 1)) Y[(size_t)(task.y + o) * 512 + r / 2] = silu(v[e]) * up[e];
         }
     }
 }
@@ -234,16 +387,13 @@ kernel void pf_moesum(device const float4* D [[buffer(0)]], device const int* In
     Y[t * 512 + j] = v;
 }
 
-INST("glu_expert", glu<4, 64, 8, 8>)
-INST("glu_shared", glu<8, 128, 2, 1>)
-INST("moe_down", moe_down<4>)
+INST("router_one", router<1, 2>)
+INST("glu_expert_one", glu<4, 64, 8, 8>)
+INST("glu_shared_one", glu<8, 128, 2, 1>)
+INST("moe_down_one", moe_down<4>)
+INST("glu_expert_multi", expert_multi<2048, 16, 4, true>)
+INST("glu_shared_multi", glu_shared_multi<1, 4>)
+INST("moe_down_multi", expert_multi<512, 16, 1, false>)
+INST("shared_down_multi", shared_down_multi<2>)
 INST("pf_xglu", pf_expert<2048, true>)
 INST("pf_xdown", pf_expert<512, false>)
-
-#define INST_STEP(T) \
-    INST("router_t" #T, router<T, 2>)
-INST_STEP(1)
-INST_STEP(2)
-INST_STEP(3)
-INST_STEP(4)
-#undef INST_STEP

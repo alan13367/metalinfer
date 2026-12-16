@@ -13,12 +13,39 @@ void Model::load(const std::string& dir, const ModelOptions& options) {
               cfg.ngramSize == 3 && cfg.headsPerNgram == 8 && cfg.pleEmbedDim == 2048 && cfg.pleConvKernel == 4 && cfg.rotaryDim == 64,
           "the kernels are specialised for Qwen4-35B-A3B");
     ws.open(dir);
-    loadWeights();
-    speculate = options.speculate && (int)layers.size() > cfg.nLayers;
+    const bool hasMtp = ws.has("mtp.fc_hidden.weight");
+    layers.resize(cfg.nLayers + hasMtp);
+    for (int i = 0; i < (int)layers.size(); i++) layers[i].full = i == cfg.nLayers || cfg.layerTypes[i] == 1;
+    speculate = options.speculate && hasMtp;
     allocState();
     reset();
     loadPipelines();
+    if (options.weights) wake();
+}
+
+void Model::wake() {
+    if (weightsIn) return;
+    loadWeights();
     Metal::get().wire();
+    weightsIn = true;
+}
+
+void Model::sleep() {
+    if (!weightsIn) return;
+    weightsIn = false;
+    if (lastPass.cb) lastPass.wait();
+    lastPass = {};
+    dropAhead();   // encoded with the buffers that go now
+    for (LayerW& L : layers) {
+        const bool full = L.full;
+        L = {};
+        L.full = full;
+    }
+    embed = lmHead = {};
+    mixer = {};
+    mtp = {};
+    ropeFreq = {};
+    ws.release();
 }
 
 void Model::loadWeights() {
@@ -29,29 +56,25 @@ void Model::loadWeights() {
     mixer = loadHc(P + "hyper_connection_mixer.");
     for (int i = 0; i < cfg.nLayers; i++) {
         const std::string prefix = P + "layers." + std::to_string(i) + ".";
-        LayerW L;
-        L.full = cfg.layerTypes[i] == 1;
+        LayerW& L = layers[i];
         L.ahc = loadHc(prefix + "attn_hyper_connection.");
         L.mhc = loadHc(prefix + "mlp_hyper_connection.");
         L.moe = loadMoe(prefix + "mlp.");
         if (L.full) L.attn = loadAttn(prefix + "self_attn.");
         else L.gdn = loadGdn(prefix + "linear_attn.");
         if (std::count(cfg.pleLayers.begin(), cfg.pleLayers.end(), i)) L.ple = loadPle(prefix + "ple.");
-        layers.push_back(L);
     }
-    if (ws.has("mtp.fc_hidden.weight")) {
+    if ((int)layers.size() > cfg.nLayers) {
         mtp.mixer = loadHc("mtp.hyper_connection_mixer.");
         mtp.fcE = ws.load("mtp.fc_embedding.weight", 2048, 8, 64);
         mtp.fcH = ws.load("mtp.fc_hidden.weight", 2048, 8, 64);
         mtp.normE = ws.normScale("mtp.pre_fc_norm_embedding.weight");
         mtp.normH = ws.normScale("mtp.pre_fc_norm_hidden.weight");
-        LayerW L;
-        L.full = true;
+        LayerW& L = layers[cfg.nLayers];
         L.ahc = loadHc("mtp.layers.0.attn_hyper_connection.");
         L.mhc = loadHc("mtp.layers.0.mlp_hyper_connection.");
         L.attn = loadAttn("mtp.layers.0.self_attn.");
         L.moe = loadMoe("mtp.layers.0.mlp.");
-        layers.push_back(L);
     }
     std::vector<float> f(32);
     for (int i = 0; i < 32; i++) f[i] = powf(cfg.ropeTheta, -(float)i / 32.0f);
@@ -149,19 +172,23 @@ PleW Model::loadPle(const std::string& prefix) {
 }
 
 void Model::loadPipelines() {
-    for (int T = 1; T <= kStep; T++) {
-        std::string t = "_t" + std::to_string(T);
-        auto p = [&](const char* n) { return Metal::get().pipe(n + t); };
-        pt[T] = {p("proj"), p("one"), p("head"), p("hc_down"), p("oproj"), p("hc_up"), p("gdn_proj"), p("gdn_step"), p("router")};
-    }
-    auto p = [&](const char* n) { return Metal::get().pipe(n); };
+    auto p = [](const std::string& n) { return Metal::get().pipe(n); };
+    auto family = [&](const std::string& t) {
+        return Pipes{p("proj" + t), p("head" + t), p("hc_down" + t), p("oproj" + t), p("hc_up" + t), p("gdn_proj" + t), p("router" + t),
+                     p("topk" + t), p("glu_expert" + t), p("glu_shared" + t), p("moe_down" + t)};
+    };
+    one = family("_one");
+    multi = family("_multi");
     ps = {p("hc_norm"), p("attn_prep"), p("idx_keys"), p("idx_query"), p("idx_score"), p("idx_select"),
-          p("attn_step"), p("attn_short"), p("attn_batch"), p("topk"), p("glu_expert"), p("glu_shared"), p("moe_down"), p("ple_gate"), p("ple_add")};
+          p("attn_step"), p("attn_short"), p("attn_batch"), p("gdn_step"), p("ple_gate"), p("ple_add")};
     pf = {p("pf_embed"), p("pf_rows"), p("pf_score"), p("pf_dot"), p("pf_hcact"), p("pf_hcmix"), p("pf_conv"), p("pf_ring"),
           p("pf_gdn"), p("pf_gnorm"), p("pf_glu"), p("pf_sort"), p("pf_xglu"), p("pf_xdown"), p("pf_moesum")};
     auto q = [&](const std::string& n) { return Tiled{Metal::get().pipe("qmm_" + n), Metal::get().pipe("qmm_" + n + "_rest")}; };
     qmm = {q("wide"), q("up"), q("proj"), q("oproj"), q("router"), q("sglu"), q("sdown")};
+    sharedDown = p("shared_down_multi");
     pRms = p("rms_row");
     pMtpSum = p("mtp_sum");
-    pCopy = p("copy4");
+    pHidden = p("hidden_push");
+    pArgPart = p("argmax_part");
+    pArgPick = p("argmax_pick");
 }

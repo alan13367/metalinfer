@@ -1,13 +1,14 @@
 #include "cli/commands.h"
 #include "cli/session.h"
+#include "cli/settings.h"
 #include "server/server.h"
 
 int runServe(const Options& o) {
     Tokenizer tk;
-    tk.load(o.modelDir);
+    tk.load(o.model);
     Model m;
     loadModel(m, o, o.gen.draft > 0);
-    Server server(m, tk, modelName(o), o.gen);
-    server.run(o.host, o.intArg(0, 8080));
+    Server server(m, tk, modelName(o), o.gen, o.idleMinutes * 60);
+    server.run(o.host, o.intArg(0, Settings::load().port));
     return 0;
 }

@@ -1,65 +1,97 @@
 // The MTP head, which drafts tokens for speculative decoding.
+//
+// It sees the sequence as pairs (final hidden streams at p, token at p + 1).
+// Passes file their hidden streams in a ring; the head catches up with all
+// pairs since mtpPos when it is needed.
 #include "model/model.h"
 #include "model/internal.h"
-#include "base/simd.h"
+#include <algorithm>
 
-/// Runs the head on T (hidden stream, following token) pairs whose hidden
-/// states sit at position `at` onwards. Leaves its own streams in s.x.
-void Model::encodeMtp(Cmd& c, MBuf hidden, int T, int at, bool logits) {
+/// Files the hidden streams of the T tokens at `at`.
+void Model::encodeHidden(Cmd& c, MBuf x, Arg at, int T) {
+    c.bind(pHidden, {x, hidden}, {at, kHidden});
+    c.threads(pHidden, 2048, T, 256);
+}
+
+/// Runs the head on T pairs whose hidden streams sit at position `at` onwards.
+/// `next`: ids of the following tokens. Leaves its own streams in s.x, and with
+/// `logits` those of the last pair in s.mLog.
+void Model::encodeMtp(Cmd& c, MBuf streams, MBuf next, int T, int at, bool logits) {
     const int li = cfg.nLayers;
-    c.run(pRms, {hidden, mtp.normH, s.mHn}, {8192}, T, 8);
+    const bool chunk = T > kStep;
+    c.bind(pf.embed, {embed.w, embed.sb, next, s.mE}, {1});
+    c.threads(pf.embed, 512, T, 256);
+    c.run(pRms, {streams, mtp.normH, s.mHn}, {8192}, T, 8);
+    c.barrier();
     c.run(pRms, {s.mE, mtp.normE, s.mEn}, {2048}, T, 8);
     c.barrier();
-    if (T <= kStep) {
-        for (int t = 0; t < T; t++)   // the 4 streams of a token are one 4-row batch
-            encodeMul(c, kProj, mtp.fcH, s.mHn.at((size_t)t * 8192 * F), s.mHp.at((size_t)t * 8192 * F), 4, 2048);
-        encodeMul(c, kProj, mtp.fcE, s.mEn, s.mEp, T, 2048);
-    } else {
+    if (chunk) {
         encodeTiled(c, qmm.proj, mtp.fcH.w, mtp.fcH.sb, s.mHn, s.mHp, 2048, 2048, 2048, T * 4);
         encodeTiled(c, qmm.proj, mtp.fcE.w, mtp.fcE.sb, s.mEn, s.mEp, 2048, 2048, 2048, T);
+    } else {
+        for (int r = 0; r < T * 4; r += kStep)   // the 4 streams of a token are 4 rows
+            encodeMul(c, kProj, mtp.fcH, s.mHn.at((size_t)r * 2048 * F), s.mHp.at((size_t)r * 2048 * F), std::min(kStep, T * 4 - r), 2048);
+        encodeMul(c, kProj, mtp.fcE, s.mEn, s.mEp, T, 2048);
     }
     c.barrier();
     c.bind(pMtpSum, {s.mHp, s.mEp, s.x}, {});
     c.threads(pMtpSum, 8192, T, 256);
     c.barrier();
-    if (T > kStep) encodeChunk(c, li, T, at, false);
+    if (chunk) encodeChunk(c, li, T, at, false);
     else encodeLayer(c, li, T, at, at + T, false);
     if (!logits) return;
-    encodeHC(c, mtp.mixer, T, true);
+    if (chunk) encodeChunkHC(c, mtp.mixer, T, true);
+    else encodeHC(c, mtp.mixer, T, true);
     encodeMul(c, kHead, lmHead, s.mxd.at((size_t)(T - 1) * 2048 * F), s.mLog, 1, kDraftVocab);
+    c.barrier();
+}
+
+/// Feeds the head all pairs up to the current position; `next` follows them.
+/// Returns how many pairs the last call to encodeMtp() covered.
+int Model::encodeCatchUp(Cmd& c, int next, bool logits) {
+    int* ids = (int*)s.mIds.host();
+    const int first = mtpPos;
+    for (int p = first; p < pos; p++) ids[p - first] = p + 1 < pos ? seq->history[p + 1] : next;
+    int n = 0;
+    while (mtpPos < pos) {
+        const int slot = mtpPos & (kHidden - 1);
+        n = std::min(pos - mtpPos, kHidden - slot);
+        encodeMtp(c, hidden.at((size_t)slot * 8192 * F), s.mIds.at((size_t)(mtpPos - first) * sizeof(int)), n, mtpPos,
+                  logits && mtpPos + n == pos);
+        c.barrier();
+        mtpPos += n;
+    }
+    return n;
 }
 
 int Model::draft(int next, int* out, int k) {
-    if (!mtpPending || k < 1) return 0;
-    const int n = mtpPending, at = pos - n;
-    for (int i = 0; i < n; i++)
-        embedding(i + 1 < n ? seq->history[at + i + 1] : next, (float*)s.mE.host() + (size_t)i * 2048);
-    for (int d = 0; d < k; d++) {
-        Cmd c;
-        c.begin();
-        if (d == 0) encodeMtp(c, mtpH, n, at, true);
-        else {
-            embedding(out[d - 1], (float*)s.mE.host());
-            encodeMtp(c, d == 1 ? s.x.at((size_t)(n - 1) * 8192 * F) : s.x, 1, pos + d - 1, true);
-        }
-        const double t0 = nowSec();
-        c.commitSignal();
-        c.waitSignal(0);
-        times.draft += nowSec() - t0;
-        out[d] = argmax((const float*)s.mLog.host(), kDraftVocab);
+    if (!speculate || mtpPos >= pos || k < 1) return 0;
+    const double t0 = nowSec();
+    check(next >= 0 && next < embed.M, "token id out of range");
+    Cmd c;
+    c.begin();
+    int last = encodeCatchUp(c, next, true) - 1;
+    for (int d = 0;; d++) {   // each draft is picked on the GPU and fed to the next one
+        const MBuf id = s.mOut.at((size_t)d * sizeof(int));
+        c.run(pArgPart, {s.mLog, s.mBest}, {}, kDraftVocab / 4096, 8);
+        c.barrier();
+        c.run(pArgPick, {s.mBest, id}, {kDraftVocab / 4096}, 1, 1);
+        c.barrier();
+        if (d + 1 == k) break;
+        encodeMtp(c, s.x.at((size_t)last * 8192 * F), id, 1, pos + d, true);
+        last = 0;
     }
-    mtpPending = 0;
+    c.commitSignal();
+    c.waitSignal(0);
+    std::copy_n((const int*)s.mOut.host(), k, out);
+    times.draft += nowSec() - t0;
     return k;
 }
 
 void Model::flushMtp(int next) {
-    if (!mtpPending) return;
-    const int n = mtpPending, at = pos - n;
-    for (int i = 0; i < n; i++)
-        embedding(i + 1 < n ? seq->history[at + i + 1] : next, (float*)s.mE.host() + (size_t)i * 2048);
+    if (!speculate || mtpPos >= pos) return;
     Cmd c;
     c.begin();
-    encodeMtp(c, mtpH, n, at, false);
+    encodeCatchUp(c, next, false);
     c.wait();
-    mtpPending = 0;
 }

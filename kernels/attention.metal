@@ -352,6 +352,83 @@ kernel void pf_score(device const float* Q [[buffer(0)]], device const half* Poo
     }
 }
 
+// attn() on the matrix units: one threadgroup per (token, kv head) with its 8
+// query heads. Keys go 32 at a time; 4 simdgroups share the 256 dimensions.
+kernel void attn_batch(device const float* Q [[buffer(0)]], device const char* Kc [[buffer(1)]],
+                       device const char* Vc [[buffer(2)]], device const float* P [[buffer(3)]],
+                       device float* O [[buffer(4)]], device const int* Sel [[buffer(5)]],
+                       constant int& pos [[buffer(6)]], constant int& selStride [[buffer(7)]],
+                       uint tgid [[threadgroup_position_in_grid]], uint sgid [[simdgroup_index_in_threadgroup]],
+                       uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float part[4][32][8];   // [simdgroup][key][head] scores over its dimensions
+    threadgroup float weight[32][8], keep[8];
+    const size_t t = tgid / 2, kvh = tgid % 2;
+    const int n = pos + int(t) + 1, nb = n >> 2, tail = n & 3;
+    device const int* sel = Sel + t * selStride;
+    const int cnt = selStride ? sel[0] : nb;
+    const int2 f = frag(lane);
+    const int dim0 = sgid * 64;
+    device const float* q = Q + (t * 16 + kvh * 8) * 256 + dim0;
+    simdgroup_float8x8 a[8];   // [head][dimension]
+    UNROLL for (int d = 0; d < 8; ++d) a[d] = simdgroup_float8x8(0);
+    float2 m = -1e30f, l = 0;  // running softmax of heads 2*sgid, 2*sgid + 1
+    for (int i = 0; i <= cnt; i += 8) {
+        // This lane's rows: keys f.x, f.x + 8, f.x + 16, f.x + 24.
+        size_t at[4];
+        float2 ks[4], vs[4];
+        UNROLL for (int j = 0; j < 4; ++j) {
+            const int b = i + j * 2 + f.x / 4, block = b < cnt ? (selStride ? sel[1 + b] : b) : b == cnt ? nb : 0;
+            at[j] = (((size_t)block * 4 + (f.x & 3)) * 2 + kvh) * QV;
+            ks[j] = float2(*(device const half2*)(Kc + at[j] + 256 + sgid * 4));
+            vs[j] = float2(*(device const half2*)(Vc + at[j] + 256 + sgid * 4));
+        }
+        simdgroup_float8x8 s[4];
+        UNROLL for (int j = 0; j < 4; ++j) s[j] = simdgroup_float8x8(0);
+        UNROLL for (int d = 0; d < 8; ++d) {
+            simdgroup_float8x8 qt, k;
+            simdgroup_load(qt, q + d * 8, 256, ulong2(0, 0), true);
+            UNROLL for (int j = 0; j < 4; ++j) {
+                reinterpret_cast<thread float2&>(k) = float2(*(device const char2*)(Kc + at[j] + dim0 + d * 8 + f.y)) * ks[j][d / 4];
+                simdgroup_multiply_accumulate(s[j], k, qt, s[j]);
+            }
+        }
+        UNROLL for (int j = 0; j < 4; ++j) simdgroup_store(s[j], &part[sgid][j * 8][0], 8);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const int b = i + int(lane) / 4;
+        const bool valid = b < cnt || (b == cnt && int(lane & 3) < tail);
+        UNROLL for (int e = 0; e < 2; ++e) {
+            const int h = sgid * 2 + e;
+            const float v = valid ? (part[0][lane][h] + part[1][lane][h] + part[2][lane][h] + part[3][lane][h]) * 0.0625f : -1e30f;
+            const float mx = max(m[e], simd_max(v)), c = exp(m[e] - mx), w = exp(v - mx);
+            l[e] = l[e] * c + simd_sum(w);
+            m[e] = mx;
+            weight[lane][h] = w;
+            if (lane == 0) keep[h] = c;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_float8x8 w[4];
+        UNROLL for (int j = 0; j < 4; ++j) simdgroup_load(w[j], &weight[j * 8][0], 8, ulong2(0, 0), true);
+        const float c = keep[f.x];
+        UNROLL for (int d = 0; d < 8; ++d) {
+            reinterpret_cast<thread float2&>(a[d]) *= c;
+            UNROLL for (int j = 0; j < 4; ++j) {
+                simdgroup_float8x8 v;
+                reinterpret_cast<thread float2&>(v) = float2(*(device const char2*)(Vc + at[j] + dim0 + d * 8 + f.y)) * vs[j][d / 4];
+                simdgroup_multiply_accumulate(a[d], w[j], v, a[d]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (lane < 2) keep[sgid * 2 + lane] = 1.0f / l[lane];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const size_t head = kvh * 8 + f.x;
+    device const float* g = P + t * PA + head * 512 + 256 + dim0 + f.y;
+    device float* o = O + (t * 16 + head) * 256 + dim0 + f.y;
+    UNROLL for (int d = 0; d < 8; ++d) {
+        const float2 v = reinterpret_cast<thread float2&>(a[d]) * keep[f.x], z(g[d * 8], g[d * 8 + 1]);
+        *(device packed_float2*)(o + d * 8) = v / (1.0f + exp(-z));
+    }
+}
+
 INST("attn_step", attn<1, 16>)
 INST("attn_short", attn<1, 4>)
-INST("attn_batch", attn<4, 1>)

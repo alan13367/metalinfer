@@ -6,11 +6,13 @@
 /// The command line, parsed.
 struct Options {
     std::string command;
-    std::string modelDir;
+    std::string model;               // as given; main() makes it a directory for the commands that load it
     std::vector<std::string> args;   // whatever is not an option
+    std::vector<std::string> given;  // the options as typed, without --model
     GenParams gen;
     std::string effort = "high", host = "localhost";
-    bool chat = false;
+    bool chat = false, lazy = false;
+    double idleMinutes = 30;
     int context = 262144;
 
     /// Throws on unknown options and bad values.

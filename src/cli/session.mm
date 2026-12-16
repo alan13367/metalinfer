@@ -10,11 +10,12 @@ void loadModel(Model& m, const Options& o, bool speculate) {
     ModelOptions mo;
     mo.maxContext = o.context;
     mo.speculate = speculate;
-    m.load(o.modelDir, mo);
+    mo.weights = !o.lazy;
+    m.load(o.model, mo);
     fprintf(stderr, "[load] %.2fs, %.1f GB resident\n", nowSec() - t0, (double)[Metal::get().dev currentAllocatedSize] / 1e9);
 }
 
 std::string modelName(const Options& o) {
-    const std::string path = o.modelDir.substr(0, o.modelDir.find_last_not_of('/') + 1);
+    const std::string path = o.model.substr(0, o.model.find_last_not_of('/') + 1);
     return path.substr(path.rfind('/') + 1);
 }

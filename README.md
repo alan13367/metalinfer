@@ -5,10 +5,10 @@ A small, fast inference engine for **Qwen4-35B-A3B** on Apple Silicon, written f
 - No Python and no dependencies beyond macOS. It reads the MLX-format weights directly but does not use the MLX library.
 - OpenAI-compatible server with streaming, tool calls and reasoning, plus a terminal chat.
 - Conversations stay cached, so each turn only processes the tokens that are new.
-- Speculative decoding with the model's own MTP head.
+- Speculative decoding from two sources: the model's own MTP head, and repetitions of the context, which make edits to existing code fast.
 - The 12.8 GB n-gram table is streamed from SSD and never fully loaded.
 
-It runs this one model: [`mlx-community/Qwen4-35B-A3B-oQ4e-mtp`](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ4e-mtp). The kernels are specialised for its shapes and quantisation.
+It runs this one model, [`mlx-community/Qwen4-35B-A3B-oQ4e-mtp`](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ4e-mtp), and finetunes of it in the same oQ4e quantisation, such as `mlx-community/Swift-Qwen4-35B-A3B-oQ4e-mtp`. The kernels are specialised for its shapes and quantisation.
 
 ## Requirements
 
@@ -18,73 +18,46 @@ It runs this one model: [`mlx-community/Qwen4-35B-A3B-oQ4e-mtp`](https://hugging
 
 Developed and tested only on an M4 Max (32-core GPU, 36 GB) with macOS 27.
 
-## Getting started
+## Install
 
 ```sh
 hf download mlx-community/Qwen4-35B-A3B-oQ4e-mtp \
     --local-dir ~/Models/mlx-community/Qwen4-35B-A3B-oQ4e-mtp
-make
-./qwen-mlx chat
+make install          # to ~/.local/bin; PREFIX=/usr/local make install for another place
+qwen-mlx chat
 ```
 
-If the model is somewhere else, pass `--model DIR` or set `QWEN_MLX_MODEL`. Run `./qwen-mlx` without arguments for all commands and options.
+The binary is self-contained, so you can delete the repository afterwards. To uninstall, run `make uninstall`, or `qwen-mlx service stop` and delete the binary.
 
-## Using it with a coding agent
+## Use it with a coding agent
 
 ```sh
-./qwen-mlx serve 8080
+qwen-mlx launch opencode      # or qwen, or pi; arguments after the name go to the agent
 ```
 
-The API is at `http://localhost:8080/v1`. Any model name and API key are accepted. Tested with opencode, Qwen Code and pi.
+This starts the server in the background if it is not running, and points the agent at it for this session. With `--model NAME` before the agent's name, the service changes to that model first. Your agent's own settings are not changed.
 
-**opencode**, in `opencode.json`:
-
-```json
-{
-  "$schema": "https://opencode.ai/config.json",
-  "model": "local/qwen",
-  "provider": {
-    "local": {
-      "npm": "@ai-sdk/openai-compatible",
-      "name": "qwen-mlx",
-      "options": { "baseURL": "http://localhost:8080/v1", "apiKey": "none" },
-      "models": {
-        "qwen": {
-          "name": "Qwen",
-          "reasoning": true,
-          "tool_call": true,
-          "limit": { "context": 262144, "output": 32768 }
-        }
-      }
-    }
-  }
-}
-```
-
-**Qwen Code**:
+The service can also be controlled directly:
 
 ```sh
-OPENAI_BASE_URL=http://localhost:8080/v1 OPENAI_API_KEY=none OPENAI_MODEL=qwen qwen --auth-type openai
+qwen-mlx service start [port]     # also starts it after every login; default port 8080
+qwen-mlx service status
+qwen-mlx service stop             # also ends the start at login
 ```
 
-**pi**, in `~/.pi/agent/models.json`:
+It loads the model with the first request, which takes about 6 seconds, and frees that memory after 30 minutes without one. Conversations stay cached meanwhile, so the next message only waits for the model. `--idle MIN` changes the time, and `--idle 0` keeps the model loaded. The other server options work here too, for example `--ctx`.
 
-```json
-{
-  "providers": {
-    "local": {
-      "baseUrl": "http://localhost:8080/v1",
-      "api": "openai-completions",
-      "apiKey": "none",
-      "models": [{
-        "id": "qwen", "name": "Qwen", "reasoning": true, "input": ["text"],
-        "contextWindow": 262144, "maxTokens": 32768,
-        "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
-      }]
-    }
-  }
-}
+To run the server in a terminal instead, use `qwen-mlx serve`. For any other client, the API is at `http://localhost:8080/v1`; it accepts any model name and API key.
+
+## Choose a model
+
+```sh
+qwen-mlx models               # what is on this Mac and can run
+qwen-mlx use swift            # make it the default; part of the name is enough
+qwen-mlx chat --model swift   # only this time
 ```
+
+Models are found in `~/Models`, in LM Studio's folder and in the Hugging Face cache. `--model` and `$QWEN_MLX_MODEL` also take a directory. A running service keeps its model until you start it again.
 
 ### Server notes
 
@@ -92,7 +65,6 @@ OPENAI_BASE_URL=http://localhost:8080/v1 OPENAI_API_KEY=none OPENAI_MODEL=qwen q
 - Requests are answered one at a time, in order. Waiting requests get keep-alive messages.
 - A cancelled request keeps the part of the prompt it had already processed.
 - `reasoning_effort` takes `xhigh`, `high` (default), `low` and `off`. Other common names are mapped to these.
-- The model stays in memory for 10 minutes after the last request. After that macOS may reclaim it, and the next request starts more slowly.
 - Not supported: images, forced tool choice, JSON schema output, and the Anthropic and OpenAI Responses APIs.
 
 ## Performance
@@ -101,14 +73,18 @@ Measured on an M4 Max (32-core GPU, 36 GB).
 
 | | |
 |---|---|
-| Generation, short chats | 104–113 tok/s |
-| Generation, 256k tokens of context | 89–101 tok/s |
-| Generation without speculative decoding | 83 tok/s |
-| Prompt processing, 2k to 7.5k tokens | 890–1,140 tok/s |
-| Prompt processing, 255,611 tokens | 870–905 tok/s (just under 5 minutes) |
+| Generation, rewriting an existing file | 328 tok/s |
+| Generation, new code | 181–201 tok/s |
+| Generation, short chats | 106–127 tok/s |
+| Generation, 256k tokens of context | 100–116 tok/s |
+| Generation without speculative decoding | 80–87 tok/s |
+| Prompt processing, 2k to 7.5k tokens | 1,190–1,290 tok/s |
+| Prompt processing, 255,611 tokens | 972 tok/s (4 min 23 s) |
 | Next turn after a 256k-token prompt | first token in 0.35 s |
 
-Prompt processing is slowest for text the Mac has not seen lately, because its n-gram rows then come from the SSD.
+Generation speed depends on how predictable the text is. `--draft` limits how many tokens the MTP head proposes per pass.
+
+Prompt processing slows down by about a quarter after some 10 seconds of continuous work, probably because the Mac lowers its GPU clock. The long prompt in the table includes that.
 
 ## Accuracy
 
@@ -116,7 +92,7 @@ Checked against the MLX implementation at full precision (fp32), on 648 position
 
 | | Same top token | Mean logit difference, range over prompts |
 |---|---|---|
-| qwen-mlx | 639 / 648 | 0.21–0.33 |
+| qwen-mlx | 637 / 648 | 0.20–0.30 |
 | MLX, bf16 | 627 / 648 | 0.28–0.41 |
 
 The comparison stops at 30,000 tokens. Beyond that, the check was a retrieval test: in a 255,611-token prompt, three facts hidden at 10%, 50% and 95% were all found.
@@ -130,4 +106,4 @@ make test           # unit tests, no model needed
 make model-tests    # tests against the model, see tests/model/README.md
 ```
 
-[docs/architecture.md](docs/architecture.md) describes the structure of the code and the main design decisions. `./qwen-mlx prof` shows the GPU time per kernel.
+[docs/architecture.md](docs/architecture.md) describes the structure of the code and the main design decisions. `qwen-mlx prof` shows the GPU time per kernel.

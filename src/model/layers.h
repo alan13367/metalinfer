@@ -22,6 +22,13 @@ struct PleW {
     int fd[128];
 };
 
+/// One row of the n-gram table: its file, mapped at `base`, and its 3 pieces.
+struct NgramRow {
+    const uint8_t *w, *s, *b;
+    int fd;
+    const uint8_t* base;
+};
+
 struct LayerW {
     bool full = false;
     HcW ahc, mhc;

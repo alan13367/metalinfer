@@ -72,12 +72,22 @@ std::vector<int64_t> WeightStore::readI64(const std::string& n) const {
 
 MBuf WeightStore::alloc(size_t n) {
     n = (n + 255) & ~(size_t)255;
-    if (n >= (8u << 20)) return MBuf(Metal::get().alloc(n));
+    auto fresh = [&](size_t bytes) {
+        buffers.push_back(Metal::get().alloc(bytes));
+        return buffers.back();
+    };
+    if (n >= (8u << 20)) return MBuf(fresh(n));
     const size_t cap = 64u << 20;
-    if (!arena || arenaUsed + n > cap) { arena = Metal::get().alloc(cap); arenaUsed = 0; }
+    if (!arena || arenaUsed + n > cap) { arena = fresh(cap); arenaUsed = 0; }
     MBuf b(arena, arenaUsed);
     arenaUsed += n;
     return b;
+}
+
+void WeightStore::release() {
+    Metal::get().release(buffers);
+    buffers.clear();
+    arena = nil;
 }
 
 MBuf WeightStore::upload(const std::vector<float>& v) {

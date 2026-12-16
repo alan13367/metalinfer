@@ -11,18 +11,19 @@
 class Server {
 public:
     /// `defaults` applies to what a request leaves open.
-    Server(Model& model, const Tokenizer& tokenizer, std::string modelName, const GenParams& defaults);
+    /// After `idleSec` without a request the weights leave memory until the next
+    /// one; 0 keeps them.
+    Server(Model& model, const Tokenizer& tokenizer, std::string modelName, const GenParams& defaults, double idleSec);
 
     /// Serves until the process ends.
     void run(const std::string& host, int port);
 
 private:
-    static constexpr double kHoldSec = 600;   // how long the model stays in memory after a request
-
     Model& model;
     const Tokenizer& tokenizer;
     const std::string modelName;
     const GenParams defaults;
+    const double idleSec;
     SessionCache cache;
     TurnQueue turns;
     std::atomic<double> lastUse{0};

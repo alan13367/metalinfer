@@ -29,13 +29,6 @@ kernel void pf_embed(device const uchar4* W [[buffer(0)]], device const uint* SB
     for (int r = 0; r < rep; ++r) X[((size_t)gid.y * rep + r) * 512 + gid.x] = v;
 }
 
-// Every lane holds two horizontally adjacent elements of a simdgroup_float8x8,
-// at this (row, column). Lets matrices be filled from gathered rows and read
-// back without a detour through threadgroup memory.
-inline int2 frag(uint lane) {
-    return int2((lane >> 4) * 4 + ((lane >> 1) & 3), (lane & 1) * 2 + ((lane >> 3) & 1) * 4);
-}
-
 // Y[t][row] = X[t] . W[row]; one threadgroup = 32 rows x NS*32 tokens, each
 // simdgroup computing 32x32 outputs from shared dequantised weights. K may span
 // several 2048-column segments. BITS 16 = plain bf16 weights.
