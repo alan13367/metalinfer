@@ -129,11 +129,25 @@ int runForce(const Options& o) {
     Model m;
     loadModel(m, o, false);
     // force <ids-file> <out> [T]: line 1 prompt ids, line 2 continuation ids fed
-    // T at a time; writes the top-20 logits of every step.
+    // T at a time; writes the top-20 logits of every step. With --image, the prompt
+    // holds the placeholders.
     std::string data = readFile(o.args[0]);
     size_t nl = data.find('\n');
     auto prompt = parseIds(data.substr(0, nl)), gen = parseIds(data.substr(nl + 1));
     const int T = o.intArg(2, 1);
+    std::vector<ImageSpan> images;   // one per --image, at the runs of placeholders in the prompt
+    if (o.images.size()) {
+        check(m.sees(), "this model cannot see images");
+        Tokenizer tk;
+        tk.load(o.model);
+        auto at = prompt.begin();
+        for (auto& path : o.images) {
+            at = std::find(at, prompt.end(), tk.specialId("<|image_pad|>"));
+            images.push_back({int(at - prompt.begin()), Image::open(readFile(path))});
+            check(images.back().end() <= (int)prompt.size(), "the prompt has too few <|image_pad|> tokens for " + path);
+            at += images.back().image->tokens();
+        }
+    }
     FILE* f = fopen(o.args[1].c_str(), "w");
     check(f != nullptr, "cannot write " + o.args[1]);
     std::vector<int> idx(m.config().vocab);
@@ -143,7 +157,7 @@ int runForce(const Options& o) {
         for (int i = 0; i < 20; i++) fprintf(f, "%d:%.5f%c", idx[i], lg[idx[i]], i == 19 ? '\n' : ' ');
     };
     double t0 = nowSec();
-    m.prefill(prompt.data(), (int)prompt.size());
+    m.prefill(prompt.data(), (int)prompt.size(), nullptr, images);
     double tp = nowSec() - t0, td = 0;
     printf("[force] prefill host %.3fs\n", m.times.host);
     dump(m.logits());

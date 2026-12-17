@@ -61,8 +61,8 @@ struct Metal {
     /// Memory from elsewhere, which has to outlive the buffer.
     MBuf wrap(void* p, size_t bytes);
     void release(MBuf& b);
-    /// Takes these out of the resident set, and lets macOS reclaim the rest.
-    void release(const std::vector<id<MTLBuffer>>& gone);
+    /// Takes these out of the resident set. `idle` lets macOS reclaim the rest.
+    void release(const std::vector<id<MTLBuffer>>& gone, bool idle);
 };
 
 /// Compute encoder in concurrent mode: dispatches may overlap until barrier().

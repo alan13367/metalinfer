@@ -2,10 +2,16 @@
 #include <algorithm>
 #include <cmath>
 
-/// Length of the common prefix.
-static int common(const std::vector<int>& a, const std::vector<int>& b) {
-    const size_t n = std::min(a.size(), b.size());
-    return int(std::mismatch(a.begin(), a.begin() + n, b.begin()).first - a.begin());
+/// Length of the common prefix. The placeholders of all pictures are the same
+/// token, so it ends before the first picture that is another one.
+static int common(const Sequence& seq, const std::vector<int>& prompt, const std::vector<ImageSpan>& images) {
+    const std::vector<int>& a = seq.history;
+    const int n = int(std::mismatch(a.begin(), a.begin() + std::min(a.size(), prompt.size()), prompt.begin()).first - a.begin());
+    for (size_t i = 0;; i++) {
+        const int old = i < seq.pictures.size() ? seq.pictures[i].at : n, at = i < images.size() ? images[i].at : n;
+        if (std::min(old, at) >= n) return n;
+        if (old != at || seq.pictures[i].id != *images[i].image) return std::min(old, at);
+    }
 }
 
 SessionCache::~SessionCache() {
@@ -16,14 +22,15 @@ SessionCache::~SessionCache() {
     for (auto& b : blobs) Metal::get().release(*b);
 }
 
-SessionCache::Start SessionCache::start(const std::vector<int>& prompt, std::vector<int> marks, const std::function<bool(int, int)>& progress) {
+SessionCache::Start SessionCache::start(const std::vector<int>& prompt, std::vector<int> marks, const std::function<bool(int, int)>& progress,
+                                        const std::vector<ImageSpan>& images) {
     const int N = (int)prompt.size();
     check(N > 0 && N <= m.maxContext(), "prompt too long");
     // At least the last token must run to produce logits.
     Session* best = nullptr;
     int from = 0;
     for (auto& s : sessions) {
-        const int shared = common(s->seq.history, prompt), limit = std::min(shared, N - 1);
+        const int shared = common(s->seq, prompt, images), limit = std::min(shared, N - 1);
         int at = s.get() == live && m.position() <= limit ? m.position() : 0;
         for (auto& sn : s->snaps) if (sn.pos <= limit) at = std::max(at, sn.pos);
         if (at > from || (at && at == from && s->used > best->used)) { best = s.get(); from = at; }
@@ -51,7 +58,6 @@ SessionCache::Start SessionCache::start(const std::vector<int>& prompt, std::vec
         if (s != best && from) {   // branch
             m.ensure(N + 64);
             s->seq.copyPrefix(best->seq, from);
-            s->seq.history.assign(prompt.begin(), prompt.begin() + from);
             for (auto& sn : best->snaps) if (sn.pos < from) s->snaps.push_back(sn);
         }
         if (from) m.restore(*resume, from);
@@ -77,7 +83,7 @@ SessionCache::Start SessionCache::start(const std::vector<int>& prompt, std::vec
     if (progress) progress(0, N - from);
     Start r;
     r.reused = from;
-    r.ok = m.prefill(prompt.data() + from, N - from, &h);
+    r.ok = m.prefill(prompt.data() + from, N - from, &h, images);
     while (s->snaps.size() && s->snaps.back().pos > m.position()) s->snaps.pop_back();
     if (!r.ok) s->prompt = m.position();
     return r;

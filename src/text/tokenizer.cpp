@@ -1,25 +1,11 @@
 #include "text/tokenizer.h"
+#include "base/base64.h"
 #include "base/file.h"
 #include "base/json.h"
 #include "text/unicode.h"
 #include <climits>
 #include <cstring>
 #include <queue>
-
-static std::string b64decode(const std::string& s) {
-    static const std::string T = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    std::string out;
-    int buf = 0, bits = 0;
-    for (char ch : s) {
-        if (ch == '=') break;
-        size_t v = T.find(ch);
-        if (v == std::string::npos) continue;
-        buf = (buf << 6) | (int)v;
-        bits += 6;
-        if (bits >= 8) { bits -= 8; out += (char)((buf >> bits) & 0xFF); }
-    }
-    return out;
-}
 
 void Tokenizer::load(const std::string& dir) {
     std::string bj = readFile(dir + "/tokenizer_config.json");
@@ -36,7 +22,7 @@ void Tokenizer::load(const std::string& dir) {
         size_t sp = line.rfind(' ');
         if (sp == std::string::npos) continue;
         int rank = atoi(line.c_str() + sp + 1);
-        ents.push_back({b64decode(line.substr(0, sp)), rank});
+        ents.push_back({base64Decode(line.substr(0, sp)), rank});
     }
     int base = (int)ents.size();
     const int vocabSize = base + 276;

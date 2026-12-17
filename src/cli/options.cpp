@@ -17,6 +17,7 @@ Options Options::parse(int argc, char** argv) {
         else if (a == "--model") o.model = value();
         else if (a == "--ctx") o.context = atoi(value());
         else if (a == "--chat") o.chat = true;
+        else if (a == "--image") o.images.push_back(value());
         else if (a == "--no-think") o.effort = "off";
         else if (a == "--effort") o.effort = value();
         else if (a == "--greedy") o.gen.sampling.greedy = true;
@@ -60,7 +61,8 @@ void printUsage() {
            "  service stop | status\n"
            "  models                        the models on this Mac that can run\n"
            "  use <name>                    make one of them the default\n"
-           "  gen <prompt|file> [--chat]    one completion, 512 tokens unless --max says otherwise\n"
+           "  gen <prompt|file> [--chat]    one completion, 512 tokens unless --max says otherwise;\n"
+           "                                --image FILE shows it a picture, and may be repeated\n"
            "\n"
            "  --model M     a name from `models`, part of one, or a directory; also $QWEN_MLX_MODEL\n"
            "  --ctx N       context length (default 262144)\n"

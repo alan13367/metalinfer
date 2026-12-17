@@ -51,13 +51,14 @@ public:
     int addRows(QMat& q, const std::string& name, int first = 0, int step = 1, int srcFirst = 0, int srcRows = -1);
     /// One tensor, same row order.
     QMat load(const std::string& name, int K, int bits, int G);
-    /// Raw copy of a BF16 tensor.
-    MBuf loadRaw(const std::string& name);
+    /// Raw copy of a tensor, with `spare` bytes of zeros after it.
+    MBuf loadRaw(const std::string& name, size_t spare = 0);
     /// Executes the queued copies from several threads. After this the mapping
     /// only serves single rows of the n-gram table.
     void run(int nThreads = 12);
-    /// Frees every buffer handed out so far. The files stay open.
-    void release();
+    /// Frees every buffer handed out so far. The files stay open. `idle`: the GPU
+    /// needs nothing else for now either.
+    void release(bool idle = true);
 
 private:
     struct Shard {

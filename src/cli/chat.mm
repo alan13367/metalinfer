@@ -39,11 +39,21 @@ static GenResult printReply(Model& m, SessionCache& cache, const Tokenizer& tk, 
     return g;
 }
 
+/// A message with pictures before its text.
+static ChatMsg userMessage(const std::string& text, const std::vector<std::shared_ptr<const Image>>& images) {
+    ChatMsg m{"user", images.empty() ? text : "", ""};
+    for (auto& image : images) m.more.push_back({"", image});
+    if (images.size()) m.more.push_back({text});
+    return m;
+}
+
 int runGen(const Options& o) {
     check(o.args.size() == 1, "gen takes one prompt or file");
     std::string text = o.args[0];
     struct stat st {};
     if (stat(text.c_str(), &st) == 0 && S_ISREG(st.st_mode)) text = readFile(text);
+    std::vector<std::shared_ptr<const Image>> images;
+    for (auto& path : o.images) images.push_back(Image::open(readFile(path)));
     GenParams gp = o.gen;
     if (!gp.maxNew) gp.maxNew = 512;
     Tokenizer tk;
@@ -51,8 +61,9 @@ int runGen(const Options& o) {
     Model m;
     loadModel(m, o, gp.draft > 0, o.ane);
     SessionCache cache(m);
-    if (o.chat) {   // the prompt as one user turn of the chat template
-        printStats(printReply(m, cache, tk, renderPrompt(tk, {{"user", text, ""}}, o.effort), gp, o.effort != "off"));
+    check(images.empty() || m.sees(), "this model cannot see images");
+    if (o.chat || images.size()) {   // the prompt as one user turn of the chat template
+        printStats(printReply(m, cache, tk, renderPrompt(tk, {userMessage(text, images)}, o.effort), gp, o.effort != "off"));
         return 0;
     }
     GenHooks on;
@@ -65,6 +76,16 @@ int runGen(const Options& o) {
     return 0;
 }
 
+/// A path as Terminal inserts it when a file is dropped on the window.
+static std::string droppedPath(const std::string& typed) {
+    std::string path;
+    for (size_t i = 0; i < typed.size(); i++) {
+        if (typed[i] == '\\' && i + 1 < typed.size()) i++;
+        path += typed[i];
+    }
+    return path.compare(0, 2, "~/") == 0 && getenv("HOME") ? getenv("HOME") + path.substr(1) : path;
+}
+
 int runChat(const Options& o) {
     Tokenizer tk;
     tk.load(o.model);
@@ -72,14 +93,24 @@ int runChat(const Options& o) {
     loadModel(m, o, o.gen.draft > 0, o.ane);
     SessionCache cache(m);
     std::vector<ChatMsg> hist;
-    printf("qwen-mlx chat, %d tokens of context. /reset clears the history, /quit exits.\n", m.maxContext());
+    std::vector<std::shared_ptr<const Image>> images;   // for the next message
+    printf("qwen-mlx chat, %d tokens of context. /image FILE shows a picture, /reset clears the history, /quit exits.\n", m.maxContext());
     std::string line;
     while (printf("\n> "), fflush(stdout), std::getline(std::cin, line)) {
         const std::string t = trimWS(line);
         if (t == "/quit" || t == "/exit") break;
-        if (t == "/reset") { hist.clear(); printf("(history cleared)\n"); continue; }
+        if (t == "/reset") { hist.clear(); images.clear(); printf("(history cleared)\n"); continue; }
         if (t.empty()) continue;
-        hist.push_back({"user", line, ""});
+        if (t.compare(0, 7, "/image ") == 0) {
+            try {
+                check(m.sees(), "this model cannot see images");
+                images.push_back(Image::open(readFile(droppedPath(trimWS(t.substr(7))))));
+                printf("(%d tokens, sent with your next message)\n", images.back()->tokens());
+            } catch (const std::exception& e) { printf("(%s)\n", e.what()); }
+            continue;
+        }
+        hist.push_back(userMessage(line, images));
+        images.clear();
         const Prompt p = renderPrompt(tk, hist, o.effort);
         if ((int)p.ids.size() >= m.maxContext()) {
             printf("(the context is full, /reset to start over)\n");

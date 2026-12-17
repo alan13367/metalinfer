@@ -4,6 +4,7 @@
 //   build/tests/offload <model-dir>
 #include "engine/session_cache.h"
 #include "expect.h"
+#include "picture.h"
 #include <algorithm>
 #include <cmath>
 #include <random>
@@ -81,6 +82,12 @@ int main(int argc, char** argv) {
     for (int& x : block) x = std::uniform_int_distribution<int>(0, 50000)(rng);
     for (int i = 0; i < sizes.back() + kAfter; i++) ids.push_back(block[i % 150]);
 
+    // And one with two pictures, which begin in different chunks.
+    const int pictured = 3000;
+    std::vector<int> seen(ids.begin(), ids.begin() + pictured + kAfter);
+    const std::vector<ImageSpan> images = {{700, Image::open(testPicture(30, 20, 1))}, {2100, Image::open(testPicture(20, 25, 2))}};
+    for (auto& i : images) std::fill(seen.begin() + i.at, seen.begin() + i.end(), 248056);   // <|image_pad|>
+
     std::vector<std::vector<float>> truth;
     for (bool ane : {false, true}) {
         Model m;
@@ -103,19 +110,21 @@ int main(int argc, char** argv) {
             for (int v = 0; v < V; v++) sum += exp(t[v]) * (t[v] - p[v]);
             same += l[std::max_element(t.begin(), t.end()) - t.begin()] == top;
         };
-        for (int n : sizes) {
+        for (size_t k = 0; k <= sizes.size(); k++) {
+            const bool pictures = k == sizes.size();
+            const int n = pictures ? pictured : sizes[k], *in = pictures ? seen.data() : ids.data();
             m.reset();
-            m.prefill(ids.data(), n);
+            m.prefill(in, n, nullptr, pictures ? images : std::vector<ImageSpan>());
             double first = 0, later = 0;
             int same = 0;
             compare(first, same);
             for (int i = 0; i < kAfter; i++) {
-                m.step(&ids[n + i], 1);
+                m.step(in + n + i, 1);
                 m.commit(1);
                 compare(later, same);
             }
             if (!ane) continue;
-            printf("%5d tokens: KL %.5f, afterwards %.5f, same best one %d/%d\n", n, first, later / kAfter, same, kAfter + 1);
+            printf("%5d tokens%s: KL %.5f, afterwards %.5f, same best one %d/%d\n", n, pictures ? " with pictures" : "", first, later / kAfter, same, kAfter + 1);
             EXPECT_EQ(first < 0.05 && later / kAfter < 0.05, true);   // text gives 0.005 on average
             EXPECT_EQ(same, kAfter + 1);
         }

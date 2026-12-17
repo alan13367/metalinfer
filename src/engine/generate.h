@@ -23,7 +23,8 @@ struct GenHooks {
     /// false ends the generation.
     std::function<bool(int tok, const std::string& piece)> token;
     /// Before the prefill, with 0 and the number of tokens that were not cached,
-    /// then every two to three seconds. Returning false then ends it.
+    /// then after each new picture and every two to three seconds. Returning false
+    /// then ends it.
     std::function<bool(int done, int total)> progress;
 };
 

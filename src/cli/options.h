@@ -11,6 +11,7 @@ struct Options {
     std::vector<std::string> given;  // the options as typed, without --model and --port
     GenParams gen;
     std::string effort = "high", host = "localhost";
+    std::vector<std::string> images; // files that go with the prompt
     bool chat = false, lazy = false, ane = true;
     double idleMinutes = 30;
     int context = 262144;

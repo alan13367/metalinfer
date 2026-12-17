@@ -1,22 +1,44 @@
 #include "text/prompt.h"
+#include "base/base64.h"
 #include "text/unicode.h"
 #include <algorithm>
 
-/// Text of an OpenAI message `content`: a string or a list of parts.
+/// The picture of a content part like {"type": "image_url", "image_url": {"url": "data:..."}},
+/// where the address may also be the value itself. Null if it is somewhere else.
+static std::shared_ptr<const Image> readImage(const Json& part) {
+    const Json *url = part.find("image_url"), *detail = part.find("detail");
+    if (!url) url = part.find("image");
+    if (url && url->type == Json::Obj) {
+        if (const Json* d = url->find("detail")) detail = d;
+        url = url->find("url");
+    }
+    if (!url || url->str.compare(0, 5, "data:") != 0) return nullptr;
+    const std::string mark = ";base64,", size = detail ? detail->asStr() : "";
+    const size_t start = url->str.find(mark);
+    check(start != std::string::npos, "unreadable image: the data: URL is not base64");
+    return Image::open(base64Decode(std::string_view(url->str).substr(start + mark.size())),
+                       size == "low" ? Image::kLow : size == "high" ? Image::kHigh : Image::kAuto);
+}
+
+/// An OpenAI message `content`: a string or a list of parts.
 static void readContent(const Json& c, ChatMsg& m) {
     if (c.type == Json::Str) { m.content = c.str; return; }
     if (c.type != Json::Arr) return;
     bool first = true;
     for (auto& part : c.arr) {
-        std::string t;
-        if (part.type == Json::Str) t = part.str;
+        ContentPart p;
+        if (part.type == Json::Str) p.text = part.str;
         else {
             const Json *kind = part.find("type"), *text = part.find("text");
-            if (text && (!kind || kind->str.find("text") != std::string::npos)) t = text->str;
-            else t = "[" + (kind ? kind->str : "attachment") + " omitted: this model server only reads text]";
+            auto is = [&](const char* what) { return kind && kind->str.find(what) != std::string::npos; };
+            if (text && (!kind || is("text"))) p.text = text->str;
+            else if (is("image")) {
+                p.image = readImage(part);
+                if (!p.image) p.text = "[image omitted: this model server does not download images]";
+            } else p.text = "[" + (kind ? kind->str : "attachment") + " omitted: this model server only reads text and images]";
         }
-        if (first) m.content = t;
-        else m.more.push_back(t);
+        if (first && !p.image) m.content = p.text;
+        else m.more.push_back(p);
         first = false;
     }
 }
@@ -66,6 +88,13 @@ Prompt renderPrompt(const Tokenizer& tk, std::vector<ChatMsg> msgs, const std::s
     auto spec = [&](const char* s) { p.ids.push_back(tk.specialId(s)); };
     auto open = [&](const char* role) { spec("<|im_start|>"); text(std::string(role) + "\n"); };
     auto close = [&] { spec("<|im_end|>"); text("\n"); };
+    auto show = [&](const ContentPart& part) {
+        if (!part.image) return text(part.text);
+        spec("<|vision_start|>");
+        p.images.push_back({(int)p.ids.size(), part.image});
+        p.ids.insert(p.ids.end(), part.image->tokens(), tk.specialId("<|image_pad|>"));
+        spec("<|vision_end|>");
+    };
 
     // Results of parallel calls go in the order of the calls.
     for (size_t i = 0; i < msgs.size(); i++) {
@@ -112,7 +141,7 @@ Prompt renderPrompt(const Tokenizer& tk, std::vector<ChatMsg> msgs, const std::s
         if (m.role == "system" || m.role == "user" || m.role == "tool") {
             open(m.role.c_str());
             text(m.content);
-            for (auto& t : m.more) text(t);
+            for (auto& part : m.more) show(part);
             if (m.role == "tool") text("\n");
             close();
         } else if (m.role == "assistant") {
@@ -121,11 +150,12 @@ Prompt renderPrompt(const Tokenizer& tk, std::vector<ChatMsg> msgs, const std::s
             text(trimWS(m.reasoning));
             spec("</think>");
             // Outer whitespace of the whole content goes, part boundaries stay.
-            std::vector<std::string> parts = {m.content};
+            std::vector<ContentPart> parts = {{m.content}};
             parts.insert(parts.end(), m.more.begin(), m.more.end());
-            for (auto& t : parts) if (!(t = trimWS(t, true, false)).empty()) break;
-            for (size_t k = parts.size(); k-- > 0;) if (!(parts[k] = trimWS(parts[k], false, true)).empty()) break;
-            for (auto& t : parts) text(t);
+            auto trimmed = [](ContentPart& part, bool left) { return part.image || !(part.text = trimWS(part.text, left, !left)).empty(); };
+            for (auto& part : parts) if (trimmed(part, true)) break;
+            for (size_t k = parts.size(); k-- > 0;) if (trimmed(parts[k], false)) break;
+            for (auto& part : parts) show(part);
             for (auto& c : m.calls) {
                 spec("<tool_call>");
                 text("\n");

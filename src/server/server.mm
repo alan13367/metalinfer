@@ -43,8 +43,8 @@ void Server::handle(HttpConnection& c) {
     else if (route == "GET /health") c.respond(200, fmt("{\"status\":\"ok\",\"loaded\":%s}", model.awake() ? "true" : "false"));
     else if (route == "GET /models")
         c.respond(200, "{\"object\":\"list\",\"data\":[{\"id\":" + jsonStr(modelName) +
-                           fmt(",\"object\":\"model\",\"created\":0,\"owned_by\":\"qwen-mlx\",\"context_length\":%d,\"max_model_len\":%d}]}",
-                               model.maxContext(), model.maxContext()));
+                           fmt(",\"object\":\"model\",\"created\":0,\"owned_by\":\"qwen-mlx\",\"context_length\":%d,\"max_model_len\":%d,\"input_modalities\":[\"text\"%s]}]}",
+                               model.maxContext(), model.maxContext(), model.sees() ? ",\"image\"" : ""));
     else c.respond(404, errorJson(404, "not found: " + r.method + " " + r.path));
 }
 
@@ -54,6 +54,7 @@ void Server::chat(HttpConnection& c, const std::string& body) {
     try {
         request = ChatRequest::parse(body, defaults);
         prompt = renderPrompt(tokenizer, request.messages, request.effort, &request.tools);
+        check(prompt.images.empty() || model.sees(), "this model cannot see images");
     } catch (const std::exception& e) {
         console.rejected(e.what());
         c.respond(400, errorJson(400, e.what()));
@@ -95,9 +96,9 @@ void Server::chat(HttpConnection& c, const std::string& body) {
         }
         return !reply->gone() && !stop.hit();
     };
-    on.progress = [&](int done, int total) {
+    on.progress = [&, first = true](int done, int total) mutable {
         console.progress(done, total);
-        return !done || reply->alive();
+        return std::exchange(first, false) || reply->alive();
     };
 
     console.waiting++;

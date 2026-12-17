@@ -29,11 +29,16 @@ inline float2 cis(float pos, float freq) {
     return float2(c, s);
 }
 
+// The angle of frequency i for a token with these 3 rotary positions: the
+// frequencies take turns at following its time, its row and its column in a
+// picture. For text all three are the same (Sequence::place).
+inline float2 turn(device const int* rot, device const float* Freq, int i) { return cis(float(rot[i % 3]), Freq[i]); }
+
 // One simdgroup per (token, unit): units 0-15 = query heads, 16-17 = kv heads.
 kernel void attn_prep(device const float* P [[buffer(0)]], device const float* Qn [[buffer(1)]],
                       device const float* Kn [[buffer(2)]], device const float* Freq [[buffer(3)]],
                       device float* Qo [[buffer(4)]], device char* Kc [[buffer(5)]],
-                      device char* Vc [[buffer(6)]], constant int& pos [[buffer(7)]], TG_ARGS) {
+                      device char* Vc [[buffer(6)]], device const int* Rot [[buffer(7)]], constant int& pos [[buffer(8)]], TG_ARGS) {
     const int idx = int(tgid * nsg + sgid);
     const int t = idx / 18, u = idx % 18;
     device const float* p = P + (size_t)t * PA;
@@ -47,7 +52,7 @@ kernel void attn_prep(device const float* P [[buffer(0)]], device const float* Q
         const int e = int(lane) * 8 + i;
         v[i] *= inv * nw[e];
         if (e < 64) {   // half-split rotary on the first 64 dims
-            const float2 r = cis(float(pos + t), Freq[e & 31]);
+            const float2 r = turn(Rot + (size_t)(pos + t) * 3, Freq, e & 31);
             const float w = src[e ^ 32] * inv * nw[e ^ 32];
             v[i] = e < 32 ? v[i] * r.x - w * r.y : v[i] * r.x + w * r.y;
         }
@@ -65,15 +70,15 @@ kernel void attn_prep(device const float* P [[buffer(0)]], device const float* Q
 // Sparse attention index. Once more than kBlockTop blocks of 4 keys are complete,
 // a query attends only to the kBlockTop blocks its 4 index heads score highest,
 // plus the incomplete tail. A block's key is the mean of its 4 raw index keys,
-// normalised and rotated to the block's first position.
+// normalised and rotated to the position of the block's first token.
 constant int kBlockTop = 512;
 constant int RAW = 64;   // ring of raw index keys
 
-inline float4 rotate_half(float4 v, float4 w, uint lane, float pos, device const float* Freq) {
+inline float4 rotate_half(float4 v, float4 w, uint lane, device const int* rot, device const float* Freq) {
     if (lane >= 16) return v;   // rotary covers the first 64 dims; w = dims ^ 32
     float4 c, s;
     UNROLL for (int i = 0; i < 4; ++i) {
-        const float2 r = cis(pos, Freq[(lane & 7) * 4 + i]);
+        const float2 r = turn(rot, Freq, (lane & 7) * 4 + i);
         c[i] = r.x;
         s[i] = r.y;
     }
@@ -91,8 +96,8 @@ kernel void idx_raw(device const float* P [[buffer(0)]], device float4* Raw [[bu
 // up to 3 before them from Raw, so idx_raw has to wait unless T is at most 8.
 kernel void idx_keys(device const float* P [[buffer(0)]], device const float4* Kn [[buffer(1)]],
                      device const float* Freq [[buffer(2)]], device const float4* Raw [[buffer(3)]],
-                     device half4* Pooled [[buffer(4)]], constant int& pos [[buffer(5)]],
-                     constant int& T [[buffer(6)]], TG_ARGS) {
+                     device half4* Pooled [[buffer(4)]], device const int* Rot [[buffer(5)]], constant int& pos [[buffer(6)]],
+                     constant int& T [[buffer(7)]], TG_ARGS) {
     const int b = (pos >> 2) + int(tgid * nsg + sgid);
     if (b * 4 + 4 > pos + T) return;
     float4 v = 0, w = 0;
@@ -102,17 +107,17 @@ kernel void idx_keys(device const float* P [[buffer(0)]], device const float4* K
         w += k[lane ^ 8] * 0.25f;
     }
     const float inv = rsqrt(simd_sum(dot(v, v)) / 128.0f + 1e-6f);
-    Pooled[(size_t)b * 32 + lane] = half4(rotate_half(v * inv * Kn[lane], w * inv * Kn[lane ^ 8], lane, float(b * 4), Freq));
+    Pooled[(size_t)b * 32 + lane] = half4(rotate_half(v * inv * Kn[lane], w * inv * Kn[lane ^ 8], lane, Rot + (size_t)b * 12, Freq));
 }
 
 // Index queries [t][4 heads][128], one simdgroup per head.
 kernel void idx_query(device const float* P [[buffer(0)]], device const float4* Qn [[buffer(1)]],
                       device const float* Freq [[buffer(2)]], device float4* Out [[buffer(3)]],
-                      constant int& pos [[buffer(4)]], TG_ARGS) {
+                      device const int* Rot [[buffer(4)]], constant int& pos [[buffer(5)]], TG_ARGS) {
     const uint idx = tgid * nsg + sgid, t = idx / 4, h = idx % 4;
     device const float4* x = (device const float4*)(P + (size_t)t * PA + 9216 + h * 128);
     const float inv = rsqrt(simd_sum(dot(x[lane], x[lane])) / 128.0f + 1e-6f);
-    Out[(size_t)idx * 32 + lane] = rotate_half(x[lane] * inv * Qn[lane], x[lane ^ 8] * inv * Qn[lane ^ 8], lane, float(pos + int(t)), Freq);
+    Out[(size_t)idx * 32 + lane] = rotate_half(x[lane] * inv * Qn[lane], x[lane ^ 8] * inv * Qn[lane ^ 8], lane, Rot + (size_t)(pos + t) * 3, Freq);
 }
 
 // S[t][block] = sum over the 4 index heads of max(0, q . k). Threadgroup (x, y):

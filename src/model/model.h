@@ -3,6 +3,8 @@
 #include "model/layers.h"
 #include "model/offload.h"
 #include "model/sequence.h"
+#include "model/tiled.h"
+#include "model/vision.h"
 #include <array>
 #include <atomic>
 #include <functional>
@@ -13,7 +15,7 @@
 struct PrefillHooks {
     std::vector<int> marks;                  // absolute positions where a chunk must end
     std::function<MBuf(int pos)> snapshot;   // chunk boundary: where to save the state, or nothing
-    std::function<bool(int pos)> progress;   // tokens done so far; false stops after the running chunk
+    std::function<bool(int pos)> progress;   // tokens done so far, also after each picture; false stops after the running chunk
 };
 
 struct ModelOptions {
@@ -46,6 +48,8 @@ public:
     bool shared() const { return offload.ready(); }
 
     const ModelConfig& config() const { return cfg; }
+    /// Whether the checkpoint can see pictures.
+    bool sees() const { return vision.present(); }
     int maxContext() const { return maxSeq; }
     /// Number of tokens processed in the attached sequence.
     int position() const { return pos; }
@@ -68,8 +72,9 @@ public:
     void restore(MBuf blob, int at);
 
     /// Appends n tokens. Afterwards logits() holds the last token's logits.
-    /// False if a hook stopped it; `pos` then says how far it got.
-    bool prefill(const int* ids, int n, const PrefillHooks* hooks = nullptr);
+    /// False if a hook stopped it; `pos` then says how far it got. `images` are
+    /// those of the whole sequence, whose placeholders are among the ids.
+    bool prefill(const int* ids, int n, const PrefillHooks* hooks = nullptr, const std::vector<ImageSpan>& images = {});
     /// Appends T <= kStep tokens, logits for all of them. Then commit()
     /// keeps the first `accepted` ones and takes the rest back.
     void step(const int* ids, int T);
@@ -130,6 +135,7 @@ private:
     } s;
     MBuf arena;
     Offload offload;
+    Vision vision;
     struct Inputs { MBuf ids, rows; } in[kStepInputs + 1];
     typedef std::array<int, 3> Ngram;     // a token and the two before it, which choose its table rows
     Ngram stepRows[kStep];                // whose rows in[kStepInputs] holds
@@ -138,9 +144,8 @@ private:
     } one, multi;
     struct { Pipe hcNorm, attnPrep, idxKeys, idxRaw, idxQuery, idxScore, idxSelect, attnStep, attnShort, attnBatch, gdnStep, pleGate, pleAdd; } ps;
     struct {
-        Pipe embed, rows, score, dot, hcAct, hcMix, conv, ring, gdn, gnorm, glu, sort, xglu, xdown, moeSum;
+        Pipe embed, image, rows, score, dot, hcAct, hcMix, conv, ring, gdn, gnorm, glu, sort, xglu, xdown, moeSum;
     } pf;
-    struct Tiled { Pipe big, rest; };     // 128- and 32-token tiles of one matrix kernel
     struct { Tiled wide, up, proj, oproj, router, sglu, sdown; } qmm;
     Pipe sharedDown, pRms, pMtpSum, pHidden, pArgPart, pArgPick, pAnePut, pAneGet, pAnePutGates, pAneGetGates, pAneNorm, pAneStream, pAneAdd;
 
@@ -177,8 +182,6 @@ private:
     void encodeGdnStep(Cmd& c, int li, int T, MBuf replay);
     void encodeSettle(Cmd& c);
     void encodeLayer(Cmd& c, int li, int T, Arg at, int limit, bool write);
-    /// Y[T][rows] = X[T] . W; W has M rows, X and Y are padded to 32 tokens.
-    void encodeTiled(Cmd& c, const Tiled& p, MBuf w, MBuf sb, MBuf x, MBuf y, int M, int xStride, int yStride, int T);
     void encodeChunkHC(Cmd& c, const HcW& h, int T, bool write);
     void encodeChunkMix(Cmd& c, const HcW& h, int T);
     // Parts of a layer for a chunk.

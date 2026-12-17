@@ -67,7 +67,7 @@ void Model::clearState() {
 
 void Model::reset() {
     pos = 0;
-    seq->history.clear();
+    seq->cut(0);
     clearState();
 }
 
@@ -108,6 +108,7 @@ void Model::ensure(int tokens) {
         grow(seq->v[i], Sequence::kVec);
         grow(seq->pool[i], Sequence::kPool);
     }
+    grow(seq->rotary, Sequence::kRotary);
     seq->cap = cap;
     dropAhead();
 }
@@ -157,7 +158,8 @@ void Model::restore(MBuf blob, int at) {
     replays = 0;
     mtpPos = at;
     pos = at;
-    seq->history.resize(at);
+    seq->cut(at);
+    seq->place(at, at + kStep);   // a draft may come next
     Cmd c;
     c.begin();
     encodeState(c, blob, at, false);

@@ -20,6 +20,7 @@ void Model::profile(int T, int ctx) {
         };
         tile(seq->k[li], Sequence::kVec); tile(seq->v[li], Sequence::kVec); tile(seq->pool[li], Sequence::kPool);
     }
+    seq->place(0, ctx + T);
     if (T <= kStep) readInputs(in[kStepInputs], n / 2, T);
     pos = ctx;
     replays = 1;

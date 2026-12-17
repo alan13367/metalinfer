@@ -34,8 +34,9 @@ public:
     /// are positions worth a snapshot, such as the end of the system prompt.
     /// progress(done, total) counts the tokens that were not cached. It is called
     /// with 0 first, and after that may return false to give up; what was processed
-    /// stays cached.
-    Start start(const std::vector<int>& prompt, std::vector<int> marks, const std::function<bool(int, int)>& progress = {});
+    /// stays cached. It is also called after each picture that is new.
+    Start start(const std::vector<int>& prompt, std::vector<int> marks, const std::function<bool(int, int)>& progress = {},
+                const std::vector<ImageSpan>& images = {});
 
     /// Forgets the live session, after an error left it in an unknown state.
     void dropLive();

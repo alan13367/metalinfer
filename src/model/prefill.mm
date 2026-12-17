@@ -4,8 +4,8 @@
 #include <algorithm>
 #include <future>
 
-void Model::encodeTiled(Cmd& c, const Tiled& p, MBuf w, MBuf sb, MBuf x, MBuf y, int M, int xStride, int yStride, int T) {
-    const int tiles = (T + 31) / 32, big = tiles / 4, rest = tiles % 4, cols = yStride < M ? yStride / 32 : M / 32;
+void encodeTiled(Cmd& c, const Tiled& p, MBuf w, MBuf sb, MBuf x, MBuf y, int M, int xStride, int yStride, int T) {
+    const int tiles = (T + 31) / 32, big = tiles / 4, rest = tiles % 4, cols = (std::min(M, yStride) + 31) / 32;
     if (big) {
         c.bind(p.big, {w, sb, x, y}, {M, xStride, yStride});
         c.groups2(p.big, cols, big, 4);
@@ -125,13 +125,21 @@ void Model::encodeChunk(Cmd& c, int li, int T, int at, bool write) {
     encodeExpertsOut(c, li, T);
 }
 
-bool Model::prefill(const int* ids, int n, const PrefillHooks* hooks) {
+bool Model::prefill(const int* ids, int n, const PrefillHooks* hooks, const std::vector<ImageSpan>& images) {
     const int end = pos + n;
     check(n > 0 && end <= maxSeq, "sequence too long");
+    // Before anything else changes, because a damaged picture ends it here. The
+    // vision tower borrows buffers that hold nothing between two passes.
+    for (const ImageSpan& i : images) {
+        if (i.end() <= pos || i.at >= end || vision.ready(*i.image)) continue;
+        vision.look(*i.image, {s.x, s.nrm, arena});
+        if (hooks && hooks->progress && !hooks->progress(pos)) { vision.tidy(); return false; }
+    }
     flushMtp(ids[0]);
     ensure(end + 3 * kStep);
-    seq->history.resize(pos);
-    seq->history.insert(seq->history.end(), ids, ids + n);
+    seq->cut(pos);
+    seq->append(ids, n, images);
+    seq->place(pos, end + kStep);   // and those of the drafts after it
 
     std::vector<int> ends;   // chunk boundaries
     const int chunk = offload.ready() ? kChunk : kGpuChunk;
@@ -228,6 +236,7 @@ bool Model::prefill(const int* ids, int n, const PrefillHooks* hooks) {
         }
         throw;
     }
-    if (pos < end) seq->history.resize(pos);
+    if (pos < end) seq->cut(pos);
+    vision.tidy();
     return pos == end;
 }

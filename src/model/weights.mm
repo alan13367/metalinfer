@@ -84,8 +84,8 @@ MBuf WeightStore::alloc(size_t n) {
     return b;
 }
 
-void WeightStore::release() {
-    Metal::get().release(buffers);
+void WeightStore::release(bool idle) {
+    Metal::get().release(buffers, idle);
     buffers.clear();
     arena = nil;
 }
@@ -139,9 +139,10 @@ QMat WeightStore::load(const std::string& name, int K, int bits, int G) {
     return q;
 }
 
-MBuf WeightStore::loadRaw(const std::string& name) {
+MBuf WeightStore::loadRaw(const std::string& name, size_t spare) {
     const TensorRef& r = ref(name);
-    MBuf b = alloc(r.end - r.start);
+    MBuf b = alloc(r.end - r.start + spare);
+    memset((uint8_t*)b.host() + (r.end - r.start), 0, spare);
     jobs.push_back({shards[r.shard].fd, r.start, 0, 1, 1, r.end - r.start, (uint8_t*)b.host(), 0, 0});
     return b;
 }

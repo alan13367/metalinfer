@@ -17,24 +17,27 @@ static constexpr int kMaxOutput = 32768;
 
 typedef std::vector<std::string> Args;
 
-static Args opencode(const std::string& url, int context) {
+static Args opencode(const std::string& url, const ServerInfo& server) {
     const std::string config =
         "{\"model\":\"qwen-mlx/qwen\",\"small_model\":\"qwen-mlx/qwen\",\"provider\":{\"qwen-mlx\":{"
         "\"npm\":\"@ai-sdk/openai-compatible\",\"name\":\"qwen-mlx\",\"options\":{\"baseURL\":" + jsonStr(url) + ",\"apiKey\":\"none\"},"
         "\"models\":{\"qwen\":{\"name\":\"Qwen\",\"reasoning\":true,\"tool_call\":true," +
-        fmt("\"limit\":{\"context\":%d,\"output\":%d}}}}}}", context, kMaxOutput);
+        (server.images ? "\"attachment\":true,\"modalities\":{\"input\":[\"text\",\"image\"],\"output\":[\"text\"]}," : "") +
+        fmt("\"limit\":{\"context\":%d,\"output\":%d}}}}}}", server.context, kMaxOutput);
     setenv("OPENCODE_CONFIG_CONTENT", config.c_str(), 1);
     return {"opencode"};
 }
 
-static Args qwenCode(const std::string& url, int) {
+static Args qwenCode(const std::string& url, const ServerInfo& server) {
     setenv("OPENAI_BASE_URL", url.c_str(), 1);
     setenv("OPENAI_API_KEY", "none", 1);
-    setenv("OPENAI_MODEL", "qwen", 1);
+    // It goes by the name to tell what a model can do, and only sends pictures to
+    // some. The limits it assumes are the same for both of these.
+    setenv("OPENAI_MODEL", server.images ? "qwen-vl-local" : "qwen", 1);
     return {"qwen", "--auth-type", "openai"};
 }
 
-static Args pi(const std::string& url, int context) {
+static Args pi(const std::string& url, const ServerInfo& server) {
     std::filesystem::create_directories(settingsDir());
     const std::string path = settingsDir() + "/pi-provider.ts";
     std::ofstream f(path);
@@ -43,9 +46,9 @@ static Args pi(const std::string& url, int context) {
          "  pi.registerProvider(\"qwen-mlx\", {\n"
          "    name: \"qwen-mlx\", baseUrl: " << jsonStr(url) << ", apiKey: \"none\", api: \"openai-completions\",\n"
          "    models: [{\n"
-         "      type: \"chat\", id: \"qwen\", name: \"Qwen\", reasoning: true, input: [\"text\"],\n"
+         "      type: \"chat\", id: \"qwen\", name: \"Qwen\", reasoning: true, input: [\"text\"" << (server.images ? ", \"image\"" : "") << "],\n"
          "      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },\n"
-         "      contextWindow: " << context << ", maxTokens: " << kMaxOutput << ",\n"
+         "      contextWindow: " << server.context << ", maxTokens: " << kMaxOutput << ",\n"
          "    }],\n"
          "  });\n"
          "}\n";
@@ -67,7 +70,7 @@ int runLaunch(const Options& o) {
         server = probeServer(port);
         fprintf(stderr, "started the qwen-mlx service with %s; end it with: qwen-mlx service stop\n", server.model.c_str());
     }
-    Args args = setup(fmt("http://localhost:%d/v1", port), server.context);
+    Args args = setup(fmt("http://localhost:%d/v1", port), server);
     args.insert(args.end(), o.args.begin() + 1, o.args.end());
     std::vector<char*> argv;
     for (auto& a : args) argv.push_back(a.data());

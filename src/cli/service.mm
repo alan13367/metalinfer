@@ -68,6 +68,7 @@ ServerInfo probeServer(int port) {
         if (m["owned_by"].asStr() != "qwen-mlx") return s;
         s.model = m["id"].asStr();
         s.context = m["context_length"].asInt();
+        if (const Json* in = m.find("input_modalities")) for (const Json& kind : in->arr) s.images |= kind.str == "image";
         const Json health = parseJson(get("/health"));
         s.loaded = !health.has("loaded") || health["loaded"].asBool();
         s.running = true;

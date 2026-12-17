@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """End-to-end checks against a running server:  server_test.py [port]"""
-import http.client, json, sys, threading, time
+import base64, http.client, json, struct, sys, threading, time, zlib
 
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8080
 failed = 0
@@ -52,6 +52,22 @@ def user(text, **more):
     return dict({"messages": [{"role": "user", "content": text}], "temperature": 0}, **more)
 
 
+def picture(width, height, color):
+    """A PNG as a data: URL; color(x, y) gives (red, green, blue)."""
+    chunk = lambda kind, data: struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    rows = b"".join(b"\0" + bytes(v for x in range(width) for v in color(x, y)) for y in range(height))
+    png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
+    return "data:image/png;base64," + base64.b64encode(png).decode()
+
+
+def show(url, **more):
+    return {"type": "image_url", "image_url": {"url": url, **more}}
+
+
+def words(text):
+    return {"type": "text", "text": text}
+
+
 def tool(name, **params):
     return {"type": "function", "function": {"name": name, "description": name, "parameters": {
         "type": "object", "properties": {k: {"type": v} for k, v in params.items()}, "required": list(params)}}}
@@ -96,6 +112,42 @@ stream(long, stop_when=lambda _: time.time() - start > 5)
 a = stream(long)
 check("cancelled prefill is resumed", a["usage"]["prompt_tokens_details"]["cached_tokens"] >= 2048, a["usage"])
 check("finds a line in a long prompt", str(1200 * 7919 % 1000) in a["content"], a["content"])
+
+red, blue, green = (255, 0, 0), (0, 0, 255), (0, 160, 0)
+halves = lambda left, right: picture(640, 384, lambda x, y: left if x < 320 else right)
+ask = "Which colour is the left half, and which the right? Answer in the form: left, right"
+both = [post(user([show(halves(*c)), words(salt + ask)], **quiet))[1] for c in ((red, blue), (green, red), (red, blue))]
+texts = [r["choices"][0]["message"]["content"].lower() for r in both]
+check("sees a picture", "red" in texts[0] and "blue" in texts[0] and texts[0].index("red") < texts[0].index("blue"), texts)
+check("pictures of one size are told apart", "green" in texts[1] and "red" in texts[1] and "blue" not in texts[1], texts)
+check("the first one again", texts[2] == texts[0], texts)
+check("a picture takes a token per 32x32 pixels", both[0]["usage"]["prompt_tokens"] - post(user(salt + ask, **quiet))[1]["usage"]["prompt_tokens"] == 20 * 12 + 2, both[0]["usage"])
+talk = user([show(halves(blue, green)), words(salt + ask)], **quiet)
+a = stream(talk)
+talk["messages"] += [{"role": "assistant", "content": a["content"]}, {"role": "user", "content": "And which of the two is on the right? One word."}]
+b = stream(talk)
+check("a question about an earlier picture", "green" in b["content"].lower(), b)
+check("which comes from the cache", b["usage"]["prompt_tokens_details"]["cached_tokens"] >= a["usage"]["prompt_tokens"] - 1, b["usage"])
+shot = tool("screenshot")
+talk = user("Take a screenshot and tell me its two colours.", tools=[shot], **quiet)
+talk["messages"] += [{"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "screenshot", "arguments": "{}"}}]},
+                     {"role": "tool", "tool_call_id": "c1", "content": [words("Done:"), show(halves(green, blue))]}]
+a = stream(talk)
+check("a picture from a tool", "green" in a["content"].lower() and "blue" in a["content"].lower(), a)
+large = picture(1600, 1200, lambda x, y: (x * 7 & 255, y * 5 & 255, x * y >> 8 & 255))
+sizes = [post(user([show(large, detail=d), words("Hi")], max_tokens=1, **quiet))[1]["usage"]["prompt_tokens"] for d in ("low", "auto", "high")]
+check("detail sets the size", sizes[0] < 300 < 1300 < sizes[1] < 1600 < sizes[2], sizes)
+for name, url in (("a damaged picture", halves(red, blue)[:-400]), ("no picture", "data:image/png;base64,SGVsbG8="), ("a data: URL without base64", "data:image/png,abc")):
+    s, r = post(user([show(url), words("Hi")], **quiet))
+    check(f"400 for {name}", s == 400 and "image" in r["error"]["message"], r)
+s, r = post(user([show("https://example.com/cat.png"), words("What did I attach? If you cannot see it, say CANNOT.")], **quiet))
+check("a picture elsewhere is not fetched", s == 200 and "cannot" in r["choices"][0]["message"]["content"].lower(), r)
+views = [show(picture(1500, 1000, lambda x, y: (x + i * 40 & 255, y & 255, i * 30))) for i in range(6)]
+start = time.time()
+stream(user(views + [words(salt)], **quiet), stop_when=lambda _: time.time() - start > 1)
+s, r = post(user("Say OK.", **quiet))
+took = time.time() - start
+check("hanging up ends the work on pictures", s == 200 and took < 6, f"{took:.1f}s")
 
 replies = {}
 threads = [threading.Thread(target=lambda i=i: replies.update({i: stream(user(f"Repeat exactly: token-{i}", **quiet))})) for i in range(4)]

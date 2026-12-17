@@ -78,11 +78,11 @@ void Metal::release(MBuf& b) {
     b = MBuf();
 }
 
-void Metal::release(const std::vector<id<MTLBuffer>>& gone) {
+void Metal::release(const std::vector<id<MTLBuffer>>& gone, bool idle) {
     std::lock_guard<std::mutex> lock(residentLock);
     for (id<MTLBuffer> b : gone) [resident removeAllocation:b];
     [resident commit];
-    [resident endResidency];
+    if (idle) [resident endResidency];
 }
 
 void Metal::wire() {

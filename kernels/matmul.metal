@@ -29,16 +29,23 @@ kernel void pf_embed(device const uchar4* W [[buffer(0)]], device const uint* SB
     for (int r = 0; r < rep; ++r) X[((size_t)gid.y * rep + r) * 512 + gid.x] = v;
 }
 
+// The embeddings of a picture, over those of its placeholders. grid = (2048, tokens)
+kernel void pf_image(device const half* E [[buffer(0)]], device float* X [[buffer(1)]], uint2 gid [[thread_position_in_grid]]) {
+    const float v = E[(size_t)gid.y * H + gid.x];
+    for (int r = 0; r < 4; ++r) X[((size_t)gid.y * 4 + r) * H + gid.x] = v;
+}
+
 // Y[t][row] = X[t] . W[row]; one threadgroup = 32 rows x NS*32 tokens, each
 // simdgroup computing 32x32 outputs from shared dequantised weights. K may span
-// several 2048-column segments. BITS 16 = plain bf16 weights.
-template <int BITS, int G, int K, int NS>
+// several segments of SK columns, with RS values from one row to the next.
+// BITS 16 = plain bf16 weights.
+template <int BITS, int G, int K, int NS, int SK = (K < 2048 ? K : 2048), int RS = SK>
 kernel void qmm(device const uchar* W [[buffer(0)]], device const uint* SB [[buffer(1)]],
                 device const float* X [[buffer(2)]], device float* Y [[buffer(3)]],
                 constant int& M [[buffer(4)]], constant int& xStride [[buffer(5)]], constant int& yStride [[buffer(6)]],
                 uint2 tg [[threadgroup_position_in_grid]], uint sgid [[simdgroup_index_in_threadgroup]],
                 uint lane [[thread_index_in_simdgroup]]) {
-    constexpr int SK = K < 2048 ? K : 2048, SEG = K / SK, RB = SK * BITS / 8, NG = BITS == 16 ? 0 : SK / G;
+    constexpr int SEG = K / SK, RB = RS * BITS / 8, NG = BITS == 16 ? 0 : SK / G;
     constexpr int PER = 16 / NS;   // float4 items to dequantise per thread and 64 columns
     threadgroup float Wt[64 * 32];   // [column][row]
     simdgroup_float8x8 a[4][4];
@@ -65,7 +72,7 @@ kernel void qmm(device const uchar* W [[buffer(0)]], device const uint* SB [[buf
                 simdgroup_float8x8 w[4], xx;
                 UNROLL for (int j = 0; j < 4; ++j) simdgroup_load(w[j], Wt + k * 32 + j * 8, 32);
                 UNROLL for (int i = 0; i < 4; ++i) {
-                    simdgroup_load(xx, x + i * 8 * xStride + seg * 2048 + c + k, xStride);
+                    simdgroup_load(xx, x + i * 8 * xStride + seg * SK + c + k, xStride);
                     UNROLL for (int j = 0; j < 4; ++j) simdgroup_multiply_accumulate(a[i][j], xx, w[j], a[i][j]);
                 }
             }
@@ -90,3 +97,13 @@ INST("qmm_up", qmm<8, 64, 256, 4>)
 INST("qmm_up_rest", qmm<8, 64, 256, 1>)
 INST("qmm_router", qmm<16, 64, 2048, 4>)
 INST("qmm_router_rest", qmm<16, 64, 2048, 1>)
+// The vision tower. Its second MLP matrix has 4304 columns, which is no multiple
+// of 64: the inputs are padded with zeros, so what it reads past a row is void.
+INST("qmm_vis", qmm<16, 64, 1152, 4>)
+INST("qmm_vis_rest", qmm<16, 64, 1152, 1>)
+INST("qmm_vis_patch", qmm<16, 64, 1536, 4>)
+INST("qmm_vis_patch_rest", qmm<16, 64, 1536, 1>)
+INST("qmm_vis_down", qmm<16, 64, 4352, 4, 4352, 4304>)
+INST("qmm_vis_down_rest", qmm<16, 64, 4352, 1, 4352, 4304>)
+INST("qmm_vis_merge", qmm<16, 64, 4608, 4, 4608>)
+INST("qmm_vis_merge_rest", qmm<16, 64, 4608, 1, 4608>)

@@ -9,7 +9,7 @@ GenResult generate(Model& m, SessionCache& cache, const Tokenizer& tk, const Pro
     res.prompt = (int)prompt.ids.size();
     if (prompt.ids.empty()) return res;
     double t0 = nowSec();
-    const SessionCache::Start st = cache.start(prompt.ids, prompt.marks, on.progress);
+    const SessionCache::Start st = cache.start(prompt.ids, prompt.marks, on.progress, prompt.images);
     res.cached = st.reused;
     res.fresh = m.position() - st.reused;
     res.prefillSec = nowSec() - t0;

@@ -25,7 +25,7 @@ xcrun metal -std=metal3.2 -fsyntax-only build/kernels.metal    # check kernels, 
 
 ## Layout
 
-`main.cpp` → `cli` → `server` → `engine` → `model` → `text`, `gpu` → `base`. A folder only includes from the ones after it, and `text` and `gpu` do not include each other. `text` and the protocol code in `server` stay free of GPU code, so that the unit tests can run without a model.
+`main.cpp` → `cli` → `server` → `engine` → `model` → `text`, `gpu` → `image` → `base`. A folder only includes from the ones after it, and `text` and `gpu` do not include each other. `text` and the protocol code in `server` stay free of GPU code, so that the unit tests can run without a model.
 
 - The Makefile finds sources by wildcard, one folder deep: `src/*/*.cpp`, `src/*/*.mm`, `tests/unit/*.cpp`, `tests/model/*.mm`.
 - A new kernel file has to be added to `KERNELS` in the Makefile. `common.metal` comes first, because all of them are compiled as one unit.
@@ -38,13 +38,15 @@ xcrun metal -std=metal3.2 -fsyntax-only build/kernels.metal    # check kernels, 
 - **The GPU must never wait for the Neural Engine.** macOS aborts a command buffer that waits for an event for more than 5 seconds, and then ignores the whole queue. Use `Cmd::splitHeld` and `AneQueue::commitAfter`.
 - `MTLResidencySet` is not thread-safe. Hold `Metal::residentLock` for every use.
 - fp16 overflows at 256 squared, and the first token of a prompt reaches about 170. Scale values down before squaring them on the Neural Engine.
+- Rows and columns that only fill up a tile hold leftovers of an earlier pass. A weight of zero does not remove a NaN, so write zeros over them where they enter a sum.
+- All images are the same token. What compares or cuts a history has to look at `Sequence::pictures` too.
 - Use `AneProgram::silu`, not the built-in one of Core ML, which is off by up to 0.015.
 - Drafts may only change the speed. Emitted tokens always come from the model's own logits.
 - The server has no authentication, so it listens on localhost unless `--host` says otherwise.
 
 ## Checking a change
 
-**Arithmetic.** Save the output of `./qwen-mlx force ids.txt before.txt` with the old build, repeat it with the new one, and compare with `cmp`. The output is the same on every run, so a refactor has to give identical files. `force`, `logits`, `check`, `bench`, `benchgen` and `prof` only use the GPU. `build/tests/offload` covers the Neural Engine.
+**Arithmetic.** Save the output of `./qwen-mlx force ids.txt before.txt` with the old build, repeat it with the new one, and compare with `cmp`. With `--image FILE`, `ids.txt` holds the placeholders. The output is the same on every run, so a refactor has to give identical files. `force`, `logits`, `check`, `bench`, `benchgen` and `prof` only use the GPU. `build/tests/offload` covers the Neural Engine, `build/tests/vision` the vision tower.
 
 **Accuracy.** The reference is MLX at fp32, not its default bf16, which flips nearly tied tokens itself. Compare the top-20 logits or the KL divergence, not the generated text: greedy text may differ between draft depths, cache states, and with or without the Neural Engine. That is rounding, not a bug.
 
@@ -74,6 +76,8 @@ Measured on an M4 Max (32-core GPU, 36 GB). Try a rejected idea again only with 
 | int8 weights on the Neural Engine, one scale per 64 values | no longer runs on the Neural Engine |
 | Only the projections on the Neural Engine | 1,404 instead of 1,555 tok/s at 61k tokens |
 | The first hyper-connection on the Neural Engine too | less accurate, hardly faster |
+| Vision attention with 1, 3 or 4 tiles of 8 patches per simdgroup instead of 2 | 1.13, 0.90 and 0.71 instead of 0.68 s for 1,508 tokens |
+| Keys of the vision attention stored transposed | no difference |
 | Persistent grid with a contiguous row range per simdgroup | gained 5% on `proj` and 1.7% on `gdn_proj` but starved the wide kernels of simdgroups; net slower in `bench` |
 
 ## Style

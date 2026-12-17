@@ -3,7 +3,7 @@
 A small, fast inference engine for **Qwen4-35B-A3B** on Apple Silicon, written from scratch in C++ and Metal. It is built to run a coding agent locally, with a context of 262,144 tokens.
 
 - No Python and no dependencies beyond macOS. It reads the MLX-format weights directly but does not use the MLX library.
-- OpenAI-compatible server with streaming, tool calls and reasoning, plus a terminal chat.
+- OpenAI-compatible server with streaming, tool calls, reasoning and image input, plus a terminal chat.
 - Prompts are processed by the GPU and the Neural Engine together, 1.3 to 1.6 times as fast as by the GPU alone.
 - Conversations stay cached, so each turn only processes the tokens that are new.
 - Speculative decoding from two sources: the model's own MTP head, and repetitions of the context, which make edits to existing code fast.
@@ -13,7 +13,7 @@ It runs this one model, [`mlx-community/Qwen4-35B-A3B-oQ4e-mtp`](https://hugging
 
 ## Requirements
 
-- An Apple Silicon Mac with 36 GB of memory or more. With a full context the engine was measured at 27 GB, which leaves little for other apps on a 36 GB Mac. `--no-ane` turns the Neural Engine off, which was measured at 2 GB less.
+- An Apple Silicon Mac with 36 GB of memory or more. With a full context the engine was measured at 27 GB, which leaves little for other apps on a 36 GB Mac. `--no-ane` turns the Neural Engine off, which was measured at 2 GB less. While it looks at a new image, the engine needs about 1.5 GB more.
 - macOS 15 or later, and the Xcode command line tools.
 - 33 GB of disk space for the model, preferably on the internal SSD.
 
@@ -52,6 +52,19 @@ The port is 8080. `--port N` changes it for `serve`, `service start` and `launch
 
 To run the server in a terminal instead, use `qwen-mlx serve`. For any other client, the API is at `http://localhost:8080/v1`; it accepts any model name and API key.
 
+## Images
+
+The coding agents above can pass images to the model, such as screenshots. In the terminal:
+
+```sh
+qwen-mlx gen "What is wrong in this dialog?" --image screenshot.png    # --image may be repeated
+qwen-mlx chat                                                          # then: /image screenshot.png
+```
+
+API clients send them as `image_url` parts with a `data:` URL. The server does not download images from other addresses; the model is told that one was left out. PNG, JPEG, HEIC, WebP, GIF (its first frame) and whatever else macOS can read will do.
+
+An image takes one token per 32x32 pixels. Larger ones are scaled down to 1.5 megapixels, which is about 1,500 tokens. The API's `detail` changes that limit: `low` is 0.26 megapixels (256 tokens), `high` 4.2 megapixels (4,096 tokens), which helps with small text.
+
 ## Choose a model
 
 ```sh
@@ -64,7 +77,7 @@ Models are found in `~/Models`, in LM Studio's folder and in the Hugging Face ca
 
 ### What the server shows
 
-In a terminal, `qwen-mlx serve` shows the request it is working on, one line for each finished one, and the averages while it waits. **PP** is the speed of reading the prompt, without the cached part, and **GEN** the speed of writing the reply. The text of conversations is never shown. The service writes the same numbers to its log as plain lines. `NO_COLOR=1` turns the colours off.
+In a terminal, `qwen-mlx serve` shows the request it is working on, one line for each finished one, and the averages while it waits. **PP** is the speed of reading the prompt, without the cached part but with the time for new images, and **GEN** the speed of writing the reply. The text of conversations is never shown. The service writes the same numbers to its log as plain lines. `NO_COLOR=1` turns the colours off.
 
 ### Server notes
 
@@ -72,7 +85,7 @@ In a terminal, `qwen-mlx serve` shows the request it is working on, one line for
 - Requests are answered one at a time, in order. Waiting requests get keep-alive messages.
 - A cancelled request keeps the part of the prompt it had already processed.
 - `reasoning_effort` takes `xhigh`, `high` (default), `low` and `off`. Other common names are mapped to these.
-- Not supported: images, forced tool choice, JSON schema output, and the Anthropic and OpenAI Responses APIs.
+- Not supported: audio and video, forced tool choice, JSON schema output, and the Anthropic and OpenAI Responses APIs.
 
 ## Performance
 
@@ -89,6 +102,9 @@ Measured on an M4 Max (32-core GPU, 36 GB).
 | Prompt processing, 16k tokens | 1,775–1,810 tok/s |
 | Prompt processing, 255,611 tokens | 1,442 tok/s (2 min 57 s) |
 | Next turn after a 256k-token prompt | first token in 0.35 s |
+| Looking at a new image of 256 / 616 / 1,508 / 2,040 tokens | 0.2 / 0.4 / 1.3 / 2.1 s |
+
+The time for an image comes on top of processing its tokens like any others. It is only needed once: later turns of the conversation find the image in the cache.
 
 Generation speed depends on how predictable the text is. `--draft` limits how many tokens the MTP head proposes per pass.
 
@@ -121,6 +137,13 @@ This table is for the GPU alone. With the Neural Engine, prompts come out betwee
 | MLX, bf16 | 97.0% | 0.0080 |
 
 The comparison stops at 30,000 tokens. Beyond that, the check was a retrieval test: in a 255,611-token prompt, three facts hidden at 10%, 50% and 95% were all found.
+
+For images, the vision tower was compared on four pictures of 152 to 2,040 tokens. Its output is within 0.05% to 0.14% of fp32, where MLX at bf16 is 4% to 7% away. The replies to two pictures, 335 positions, against fp32:
+
+| | Same top token | KL divergence, over the 20 likeliest tokens |
+|---|---|---|
+| qwen-mlx, `--no-ane` | 324 / 335 | 0.010 |
+| MLX, bf16 | 320 / 335 | 0.033 |
 
 The KV cache is stored in 8 bits, which costs a little accuracy and keeps a full context at about 3.3 GB.
 

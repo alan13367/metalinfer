@@ -14,6 +14,7 @@ void Model::load(const std::string& dir, const ModelOptions& options) {
           "the kernels are specialised for Qwen4-35B-A3B");
     ws.open(dir);
     const bool hasMtp = ws.has("mtp.fc_hidden.weight");
+    if (ws.has("vision_tower.patch_embed.proj.weight")) vision.open(dir);
     layers.resize(cfg.nLayers + hasMtp);
     for (int i = 0; i < (int)layers.size(); i++) layers[i].full = i == cfg.nLayers || cfg.layerTypes[i] == 1;
     speculate = options.speculate && hasMtp;
@@ -185,10 +186,9 @@ void Model::loadPipelines() {
     multi = family("_multi");
     ps = {p("hc_norm"), p("attn_prep"), p("idx_keys"), p("idx_raw"), p("idx_query"), p("idx_score"), p("idx_select"),
           p("attn_step"), p("attn_short"), p("attn_batch"), p("gdn_step"), p("ple_gate"), p("ple_add")};
-    pf = {p("pf_embed"), p("pf_rows"), p("pf_score"), p("pf_dot"), p("pf_hcact"), p("pf_hcmix"), p("pf_conv"), p("pf_ring"),
+    pf = {p("pf_embed"), p("pf_image"), p("pf_rows"), p("pf_score"), p("pf_dot"), p("pf_hcact"), p("pf_hcmix"), p("pf_conv"), p("pf_ring"),
           p("pf_gdn"), p("pf_gnorm"), p("pf_glu"), p("pf_sort"), p("pf_xglu"), p("pf_xdown"), p("pf_moesum")};
-    auto q = [&](const std::string& n) { return Tiled{Metal::get().pipe("qmm_" + n), Metal::get().pipe("qmm_" + n + "_rest")}; };
-    qmm = {q("wide"), q("up"), q("proj"), q("oproj"), q("router"), q("sglu"), q("sdown")};
+    qmm = {Tiled("wide"), Tiled("up"), Tiled("proj"), Tiled("oproj"), Tiled("router"), Tiled("sglu"), Tiled("sdown")};
     sharedDown = p("shared_down_multi");
     pRms = p("rms_row");
     pMtpSum = p("mtp_sum");

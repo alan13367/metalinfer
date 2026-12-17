@@ -68,13 +68,13 @@ void Model::encodeMoe(Cmd& c, const MoeW& m, int T) {
 void Model::encodeAttn(Cmd& c, int li, int T, Arg at, int limit) {
     const AttnW& a = layers[li].attn;
     const bool batch = T > kStep, sparse = needsSparse(limit);
-    c.run(ps.attnPrep, {s.p, a.qn, a.kn, ropeFreq, s.q, seq->k[li], seq->v[li]}, {at}, (size_t)T * 18, 1);
-    c.run(ps.idxKeys, {s.p, a.ikn, ropeFreq, idxRaw[li], seq->pool[li]}, {at, T}, (size_t)T / 4 + 1, 1);
+    c.run(ps.attnPrep, {s.p, a.qn, a.kn, ropeFreq, s.q, seq->k[li], seq->v[li], seq->rotary}, {at}, (size_t)T * 18, 1);
+    c.run(ps.idxKeys, {s.p, a.ikn, ropeFreq, idxRaw[li], seq->pool[li], seq->rotary}, {at, T}, (size_t)T / 4 + 1, 1);
     // A long pass overwrites the raw keys that its first block still needs.
     auto keepRaw = [&] { c.run(ps.idxRaw, {s.p, idxRaw[li]}, {at, T}, (size_t)std::min(T, 16), 1); };
     if (!batch) keepRaw();
     if (sparse) {
-        c.run(ps.idxQuery, {s.p, a.iqn, ropeFreq, s.iq}, {at}, (size_t)T * 4, 1);
+        c.run(ps.idxQuery, {s.p, a.iqn, ropeFreq, s.iq, seq->rotary}, {at}, (size_t)T * 4, 1);
         const int nb = (limit / 4 + 31) / 32 * 32, range = batch ? 256 : 32;
         const int sub = batch ? std::min<size_t>(T, kScores / nb / 32 * 32) : T;
         for (int t0 = 0; t0 < T; t0 += sub) {
@@ -170,8 +170,9 @@ void Model::step(const int* ids, int T) {
     check(T >= 1 && T <= kStep && pos + T <= maxSeq + kStep, "bad step");
     ensure(pos + 3 * kStep);   // this pass, and the next one with its drafts
     if (speculate && pos + T - mtpPos > kHidden) flushMtp(ids[0]);
-    seq->history.resize(pos);
-    seq->history.insert(seq->history.end(), ids, ids + T);
+    seq->cut(pos);
+    seq->append(ids, T);
+    seq->place(pos, pos + T + kStep);   // and those of the drafts after it
     readInputs(in[kStepInputs], pos, T);
     setPassArgs();
     // Passes are encoded in advance, one per width, while the GPU is busy. Each
@@ -205,6 +206,6 @@ void Model::commit(int accepted) {
     replays = accepted;
     replaySlot ^= 1;
     pos += accepted;
-    seq->history.resize(pos);
+    seq->cut(pos);
     stepT = 0;
 }
