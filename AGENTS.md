@@ -58,9 +58,9 @@ xcrun metal -std=metal3.2 -fsyntax-only build/kernels.metal    # check kernels, 
 
 ## Limits and rejected ideas
 
-Measured on an M4 Max (32-core GPU, 36 GB). Try a rejected idea again only with a new reason.
+Measured on an M4 Max (32-core GPU, 36 GB). Try a rejected idea again only with a new reason. The GPU reads at most about 378 GB/s from main memory (shared and private buffers alike, measured on a 2 GB stream), so the 2.9 GB a pass reads need at least 7.8 ms.
 
-- **Generation** is bound by memory bandwidth: 7.7 ms per 1-token pass at best, about 11 ms now. The lever is more correct drafts per pass, not faster passes.
+- **Generation** is bound by memory bandwidth: 7.8 ms per 1-token pass at best, about 11 ms now. The kernels already reach that rate when dispatches overlap (removing the barriers as a timing-only diagnostic gives about 8.4 ms, 352 GB/s); the rest is the drain of 13 to 14 dependent dispatch groups per layer. Capturing it needs a persistent kernel with a device-wide barrier. The lever in the current design is more correct drafts per pass, not faster passes.
 - **Prefill** is bound by compute: 1,400 to 1,500 tok/s is realistic for the GPU alone, and about 1,800 is reached with the Neural Engine.
 
 | Rejected | Because |
@@ -74,6 +74,7 @@ Measured on an M4 Max (32-core GPU, 36 GB). Try a rejected idea again only with 
 | int8 weights on the Neural Engine, one scale per 64 values | no longer runs on the Neural Engine |
 | Only the projections on the Neural Engine | 1,404 instead of 1,555 tok/s at 61k tokens |
 | The first hyper-connection on the Neural Engine too | less accurate, hardly faster |
+| Persistent grid with a contiguous row range per simdgroup | gained 5% on `proj` and 1.7% on `gdn_proj` but starved the wide kernels of simdgroups; net slower in `bench` |
 
 ## Style
 
