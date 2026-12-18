@@ -33,12 +33,13 @@ The binary is self-contained, so you can delete the repository afterwards. To un
 ## Use it with a coding agent
 
 ```sh
-qwen-mlx launch opencode      # or qwen, or pi; arguments after the name go to the agent
+qwen-mlx serve                # in one terminal, or `qwen-mlx service start` for the background
+qwen-mlx launch opencode      # in another; or qwen, or pi; arguments after the name go to the agent
 ```
 
-This starts the server in the background if it is not running, and points the agent at it for this session. With `--model NAME` before the agent's name, the service changes to that model first. Your agent's own settings are not changed.
+`launch` points the agent at the server that is running, for this session, under the name of its model. It does not start a server. Your agent's own settings are not changed.
 
-The service can also be controlled directly:
+The server can also run in the background:
 
 ```sh
 qwen-mlx service start            # also starts it after every login
@@ -50,7 +51,7 @@ It loads the model with the first request, which takes about 6 seconds, and free
 
 The port is 8080. `--port N` changes it for `serve`, `service start` and `launch`; the service's port is remembered.
 
-To run the server in a terminal instead, use `qwen-mlx serve`. For any other client, the API is at `http://localhost:8080/v1`; it accepts any model name and API key.
+For any other client, the API is at `http://localhost:8080/v1`; it accepts any model name and API key.
 
 ## Images
 

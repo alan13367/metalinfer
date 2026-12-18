@@ -55,7 +55,7 @@ void printUsage() {
     printf("usage: qwen-mlx <command> [options]\n"
            "\n"
            "  chat                          talk to the model in the terminal\n"
-           "  launch opencode|qwen|pi ...   run a coding agent on the local model\n"
+           "  launch opencode|qwen|pi ...   run a coding agent on the server that is running\n"
            "  serve [port]                  OpenAI-compatible HTTP server in this terminal\n"
            "  service start [port]          the same in the background, also after login\n"
            "  service stop | status\n"
