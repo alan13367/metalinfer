@@ -2,8 +2,8 @@
 #include "qwen4/config.h"
 #include "qwen4/layers.h"
 #include "qwen4/offload.h"
+#include "gpu/tiled.h"
 #include "model/model.h"
-#include "qwen4/tiled.h"
 #include "qwen4/vision.h"
 #include <array>
 #include <vector>

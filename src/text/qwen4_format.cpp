@@ -13,6 +13,8 @@ public:
         return std::make_unique<Qwen4ReplyParser>(Qwen4Tokens(tk), effort != "off", tools);
     }
     bool ends(int token) const override { return token == end1 || token == end2; }
+    const ImageStyle& pictures() const override { return kQwen4Images; }
+    int placeholder() const override { return tk.specialId("<|image_pad|>"); }
 
 private:
     const int end1, end2;
@@ -29,7 +31,7 @@ Prompt Qwen4Format::render(std::vector<ChatMsg> msgs, const std::string& asked, 
         if (!part.image) return text(part.text);
         spec("<|vision_start|>");
         p.images.push_back({(int)p.ids.size(), part.image});
-        p.ids.insert(p.ids.end(), part.image->tokens(), tk.specialId("<|image_pad|>"));
+        p.ids.insert(p.ids.end(), part.image->tokens(), placeholder());
         spec("<|vision_end|>");
     };
 

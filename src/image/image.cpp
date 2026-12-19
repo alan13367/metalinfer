@@ -39,13 +39,21 @@ bool complete(CGImageSourceRef source, const std::string& file) {
 /// Weights of the source pixels that make up one target pixel.
 struct Taps { int first; std::vector<float> w; };
 
-std::vector<Taps> cubicTaps(int from, int to) {
-    auto cubic = [](double x) {
-        x = std::abs(x);
-        const double a = -0.5;
-        return x < 1 ? ((a + 2) * x - (a + 3)) * x * x + 1 : x < 2 ? (((x - 5) * x + 8) * x - 4) * a : 0.0;
-    };
-    const double scale = (double)from / to, wide = std::max(scale, 1.0), support = 2 * wide;
+double cubic(double x) {
+    x = std::abs(x);
+    const double a = -0.5;
+    return x < 1 ? ((a + 2) * x - (a + 3)) * x * x + 1 : x < 2 ? (((x - 5) * x + 8) * x - 4) * a : 0.0;
+}
+
+double lanczos3(double x) {
+    if (x == 0) return 1;
+    x *= M_PI;
+    return std::abs(x) < 3 * M_PI ? 3 * std::sin(x) * std::sin(x / 3) / (x * x) : 0.0;
+}
+
+std::vector<Taps> tapsFor(int from, int to, bool lanczos) {
+    const auto filter = lanczos ? lanczos3 : cubic;
+    const double scale = (double)from / to, wide = std::max(scale, 1.0), support = (lanczos ? 3 : 2) * wide;
     std::vector<Taps> out(to);
     for (int i = 0; i < to; i++) {
         const double center = (i + 0.5) * scale;
@@ -53,17 +61,59 @@ std::vector<Taps> cubicTaps(int from, int to) {
         Taps& t = out[i];
         t.first = first;
         double sum = 0;
-        for (int x = first; x < last; x++) sum += cubic((x - center + 0.5) / wide);
-        for (int x = first; x < last; x++) t.w.push_back((float)(cubic((x - center + 0.5) / wide) / sum));
+        for (int x = first; x < last; x++) sum += filter((x - center + 0.5) / wide);
+        for (int x = first; x < last; x++) t.w.push_back((float)(filter((x - center + 0.5) / wide) / sum));
     }
     return out;
 }
 
+void fitQwen4(int width, int height, int maxPixels, int& cols, int& rows) {
+    constexpr int S = 32;
+    // nearbyint rounds halves to even, like the original's round().
+    double h = std::nearbyint((double)height / S), w = std::nearbyint((double)width / S);
+    if (h * w * S * S > maxPixels) {
+        const double shrink = std::sqrt((double)height * width / maxPixels);
+        h = std::max(1.0, std::floor(height / shrink / S));
+        w = std::max(1.0, std::floor(width / shrink / S));
+    } else if (h * w * S * S < kMinPixels) {
+        const double grow = std::sqrt(kMinPixels / ((double)height * width));
+        h = std::ceil(height * grow / S);
+        w = std::ceil(width * grow / S);
+    }
+    rows = (int)h;
+    cols = (int)w;
+}
+
+/// Of the sizes next to the ideal one, the one with the closest aspect ratio.
+void fitGlimmer(int width, int height, int maxPixels, int& cols, int& rows) {
+    constexpr int S = 28;
+    const int most = std::min(4096, maxPixels / (S * S));
+    double h = (double)height / S, w = (double)width / S;
+    const double ratio = w / h;
+    if (h * w > most) {
+        h = std::sqrt(most / ratio);
+        w = h * ratio;
+    }
+    rows = std::max(1, (int)std::nearbyint(h));
+    cols = std::max(1, (int)std::nearbyint(w));
+    double best = INFINITY;
+    for (const double r : {std::floor(h), std::ceil(h)}) for (const double c : {std::floor(w), std::ceil(w)}) {
+        if (r < 1 || c < 1 || r * c > most) continue;
+        const double off = std::abs(r / c - (double)height / width);
+        if (off > best || (off == best && r * c < rows * cols)) continue;
+        best = off;
+        rows = (int)r;
+        cols = (int)c;
+    }
+}
+
 }  // namespace
 
-std::vector<uint8_t> resizeRgb(const std::vector<uint8_t>& rgb, int width, int height, int toWidth, int toHeight) {
+const ImageStyle kQwen4Images = {32, false, fitQwen4}, kGlimmerImages = {28, true, fitGlimmer};
+
+std::vector<uint8_t> resizeRgb(const std::vector<uint8_t>& rgb, int width, int height, int toWidth, int toHeight, bool lanczos) {
     if (width == toWidth && height == toHeight) return rgb;
-    const std::vector<Taps> across = cubicTaps(width, toWidth), down = cubicTaps(height, toHeight);
+    const std::vector<Taps> across = tapsFor(width, toWidth, lanczos), down = tapsFor(height, toHeight, lanczos);
     const size_t line = (size_t)toWidth * 3;
     std::vector<float> wide((size_t)height * line);
     for (int y = 0; y < height; y++)
@@ -88,24 +138,7 @@ std::vector<uint8_t> resizeRgb(const std::vector<uint8_t>& rgb, int width, int h
     return out;
 }
 
-void fitTokens(int width, int height, int maxPixels, int& cols, int& rows) {
-    constexpr int S = Image::kToken;
-    // nearbyint rounds halves to even, like the original's round().
-    double h = std::nearbyint((double)height / S), w = std::nearbyint((double)width / S);
-    if (h * w * S * S > maxPixels) {
-        const double shrink = std::sqrt((double)height * width / maxPixels);
-        h = std::max(1.0, std::floor(height / shrink / S));
-        w = std::max(1.0, std::floor(width / shrink / S));
-    } else if (h * w * S * S < kMinPixels) {
-        const double grow = std::sqrt(kMinPixels / ((double)height * width));
-        h = std::ceil(height * grow / S);
-        w = std::ceil(width * grow / S);
-    }
-    rows = (int)h;
-    cols = (int)w;
-}
-
-std::shared_ptr<const Image> Image::open(std::string file, int maxPixels) {
+std::shared_ptr<const Image> Image::open(std::string file, int maxPixels, const ImageStyle& style) {
     const Ref<CGImageSourceRef> source(openSource(file));
     const Ref<CFDictionaryRef> info(source && CGImageSourceGetCount(source) ? CGImageSourceCopyPropertiesAtIndex(source, 0, nullptr) : nullptr);
     check(info, "unreadable image: not a picture, or an unknown format");
@@ -125,7 +158,8 @@ std::shared_ptr<const Image> Image::open(std::string file, int maxPixels) {
     check((long long)w * h <= kMaxStored, fmt("the image is too large: %dx%d pixels", w, h));
     check(std::max(w, h) <= 200LL * std::min(w, h), fmt("the image is too narrow: %dx%d pixels", w, h));
     if (out->orientation > 4) std::swap(w, h);
-    fitTokens(w, h, maxPixels, out->cols, out->rows);
+    out->style = &style;
+    style.fit(w, h, maxPixels, out->cols, out->rows);
     unsigned char digest[CC_SHA256_DIGEST_LENGTH];
     CC_SHA256(file.data(), (CC_LONG)file.size(), digest);
     out->hash.assign((const char*)digest, sizeof digest);
@@ -169,5 +203,5 @@ std::vector<uint8_t> Image::pixels() const {
             if (orientation == 3 || orientation == 4 || orientation == 6 || orientation == 7) sy = h - 1 - sy;
             std::copy_n(&rgbx[((size_t)sy * w + sx) * 4], 3, &rgb[((size_t)y * W + x) * 3]);
         }
-    return resizeRgb(rgb, W, H, cols * kToken, rows * kToken);
+    return resizeRgb(rgb, W, H, cols * style->token, rows * style->token, style->lanczos);
 }

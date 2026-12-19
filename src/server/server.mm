@@ -52,7 +52,7 @@ void Server::chat(HttpConnection& c, const std::string& body) {
     ChatRequest request;
     Prompt prompt;
     try {
-        request = ChatRequest::parse(body, defaults);
+        request = ChatRequest::parse(body, defaults, format.pictures());
         prompt = format.render(request.messages, request.effort, &request.tools);
         check(prompt.images.empty() || model.sees(), "this model cannot see images");
     } catch (const std::exception& e) {

@@ -21,6 +21,10 @@ public:
     virtual std::unique_ptr<ReplyParser> parser(const std::string& effort, const Json* tools = nullptr) const = 0;
     /// Whether this token ends a reply.
     virtual bool ends(int token) const = 0;
+    /// How the model wants its pictures, which have to be opened that way.
+    virtual const ImageStyle& pictures() const = 0;
+    /// The token that stands for every part of a picture.
+    virtual int placeholder() const = 0;
 
 protected:
     explicit ChatFormat(const Tokenizer& tokenizer) : tk(tokenizer) {}

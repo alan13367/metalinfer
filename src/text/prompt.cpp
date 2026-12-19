@@ -5,7 +5,7 @@
 
 /// The picture of a content part like {"type": "image_url", "image_url": {"url": "data:..."}},
 /// where the address may also be the value itself. Null if it is somewhere else.
-static std::shared_ptr<const Image> readImage(const Json& part) {
+static std::shared_ptr<const Image> readImage(const Json& part, const ImageStyle& style) {
     const Json *url = part.find("image_url"), *detail = part.find("detail");
     if (!url) url = part.find("image");
     if (url && url->type == Json::Obj) {
@@ -17,11 +17,11 @@ static std::shared_ptr<const Image> readImage(const Json& part) {
     const size_t start = url->str.find(mark);
     check(start != std::string::npos, "unreadable image: the data: URL is not base64");
     return Image::open(base64Decode(std::string_view(url->str).substr(start + mark.size())),
-                       size == "low" ? Image::kLow : size == "high" ? Image::kHigh : Image::kAuto);
+                       size == "low" ? Image::kLow : size == "high" ? Image::kHigh : Image::kAuto, style);
 }
 
 /// An OpenAI message `content`: a string or a list of parts.
-static void readContent(const Json& c, ChatMsg& m) {
+static void readContent(const Json& c, ChatMsg& m, const ImageStyle& style) {
     if (c.type == Json::Str) { m.content = c.str; return; }
     if (c.type != Json::Arr) return;
     bool first = true;
@@ -33,7 +33,7 @@ static void readContent(const Json& c, ChatMsg& m) {
             auto is = [&](const char* what) { return kind && kind->str.find(what) != std::string::npos; };
             if (text && (!kind || is("text"))) p.text = text->str;
             else if (is("image")) {
-                p.image = readImage(part);
+                p.image = readImage(part, style);
                 if (!p.image) p.text = "[image omitted: this model server does not download images]";
             } else p.text = "[" + (kind ? kind->str : "attachment") + " omitted: this model server only reads text and images]";
         }
@@ -43,7 +43,7 @@ static void readContent(const Json& c, ChatMsg& m) {
     }
 }
 
-std::vector<ChatMsg> readMessages(const Json& messages) {
+std::vector<ChatMsg> readMessages(const Json& messages, const ImageStyle& style) {
     check(messages.type == Json::Arr && messages.size(), "messages must be a non-empty array");
     std::vector<ChatMsg> out;
     for (const Json& jm : messages.arr) {
@@ -51,7 +51,7 @@ std::vector<ChatMsg> readMessages(const Json& messages) {
         if (const Json* r = jm.find("role")) m.role = r->asStr();
         check(m.role == "system" || m.role == "developer" || m.role == "user" || m.role == "assistant" || m.role == "tool",
               "unsupported role: " + m.role);
-        if (const Json* c = jm.find("content")) readContent(*c, m);
+        if (const Json* c = jm.find("content")) readContent(*c, m, style);
         const Json* think = jm.find("reasoning_content");
         if (!think || think->type == Json::Null) think = jm.find("reasoning");
         if (think) m.reasoning = think->asStr();

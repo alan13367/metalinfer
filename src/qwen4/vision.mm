@@ -12,7 +12,7 @@ void Vision::load() {
     if (!opened) {
         ws.open(path);
         auto p = [](const char* n) { return Metal::get().pipe(n); };
-        wide = Tiled("vis"); first = Tiled("vis_patch"); narrow = Tiled("vis_down"); merge = Tiled("vis_merge");
+        wide = Tiled("vis"); first = Tiled("1536"); narrow = Tiled("vis_down"); merge = Tiled("vis_merge");
         pixels = p("vis_pixels"); start = p("vis_start"); layerNorm = p("vis_norm"); heads = p("vis_qkv"); attention = p("vis_attn");
         add = p("vis_add"); gelu = p("vis_gelu"); geluExact = p("vis_gelu_exact"); out = p("vis_out");
         opened = true;
@@ -42,15 +42,6 @@ void Vision::load() {
     ws.run();
     Metal::get().wire();
     loaded = true;
-}
-
-bool Vision::ready(const ImageId& id) const {
-    return std::any_of(seen.begin(), seen.end(), [&](const Seen& s) { return s.id == id; });
-}
-
-MBuf Vision::embeddings(const ImageId& id) {
-    for (Seen& s : seen) if (s.id == id) { s.used = ++clock; return s.rows; }
-    die("the embeddings of an image are missing");
 }
 
 void Vision::look(const Image& image, const Scratch& scratch) {
@@ -124,7 +115,7 @@ void Vision::look(const Image& image, const Scratch& scratch) {
     c.wait();
     mt.release(input);
     mt.release(turns);
-    seen.push_back({image, rows, ++clock});
+    done.put(image, rows, (size_t)tokens * kOut * 2);
 }
 
 void Vision::tidy() {
@@ -135,12 +126,5 @@ void Vision::tidy() {
         blocks.clear();
         ws.release(false);
     }
-    size_t total = 0;
-    for (const Seen& s : seen) total += (size_t)s.id.tokens() * kOut * 2;
-    while (total > kKeep) {
-        auto oldest = std::min_element(seen.begin(), seen.end(), [](const Seen& a, const Seen& b) { return a.used < b.used; });
-        total -= (size_t)oldest->id.tokens() * kOut * 2;
-        Metal::get().release(oldest->rows);
-        seen.erase(oldest);
-    }
+    done.trim();
 }

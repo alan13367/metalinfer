@@ -1,5 +1,6 @@
 #pragma once
 #include "glimmer/drafter.h"
+#include "glimmer/vision.h"
 #include "model/model.h"
 #include "model/weights.h"
 #include <vector>
@@ -13,6 +14,7 @@ public:
     void load(const std::string& dir, const ModelOptions& options) override;
     void sleep() override;
     void wake() override;
+    bool sees() const override { return vision.present(); }
     void reset() override;
     void attach(Sequence* to) override;
     void ensure(int tokens) override;
@@ -44,13 +46,14 @@ private:
     double ropeTheta = 0;
     bool speculate = false;
     GlimmerDrafter drafter;
+    GlimmerVision vision;
     DenseOps ops;
 
     struct Scratch {
         MBuf x, in, inSums, p, act, actSums, q, y, ySums, br, logits;
         MBuf ids, stepIds, par;   // par: the position, for passes encoded in advance
     } s;
-    struct Pipes { Pipe embed, norm, act, prep, attnStep, attnMany, tap, limit; } ps;
+    struct Pipes { Pipe embed, norm, act, prep, attnStep, attnMany, tap, limit, image; } ps;
 
     // --- live state: keys and values of the layers with a window. The other
     // layers have theirs in the attached sequence.
@@ -66,8 +69,12 @@ private:
     void allocState();
     void dropAhead();
     /// One pass: embeds T tokens from `ids`, and runs all layers. logits: of how
-    /// many tokens at the end.
-    void encodePass(Cmd& c, MBuf ids, int T, Arg at, int logits);
+    /// many tokens at the end. `images`: those of the whole sequence, if any are
+    /// among the tokens.
+    void encodePass(Cmd& c, MBuf ids, int T, Arg at, int logits, const std::vector<ImageSpan>& images = {});
+    /// Computes the embeddings of the pictures up to `end` that are not ready.
+    /// False if a hook stopped it.
+    bool look(const std::vector<ImageSpan>& images, int end, const PrefillHooks* hooks);
     void encodeLayer(Cmd& c, int li, int T, Arg at);
     void setPos() { *(int*)s.par.host() = pos; }
     template <class Fn> void statePieces(int at, Fn f) const;

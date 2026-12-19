@@ -40,8 +40,15 @@ void Glimmer::encodeLayer(Cmd& c, int li, int T, Arg at) {
     c.barrier();
 }
 
-void Glimmer::encodePass(Cmd& c, MBuf ids, int T, Arg at, int wanted) {
+void Glimmer::encodePass(Cmd& c, MBuf ids, int T, Arg at, int wanted, const std::vector<ImageSpan>& images) {
     c.run(ps.embed, {embed.w, embed.sb, ids, s.x}, {embed.bits, 1}, T, 4);
+    c.barrier();
+    for (const ImageSpan& i : images) {
+        const int first = std::max(i.at, pos), last = std::min(i.end(), pos + T);
+        if (first >= last) continue;
+        c.bind(ps.image, {vision.embeddings(*i.image).at((size_t)(first - i.at) * kHidden * kHalf), s.x.at((size_t)(first - pos) * kHidden * F)}, {});
+        c.threads(ps.image, kHidden / 4, last - first, 256);
+    }
     c.barrier();
     for (size_t li = 0; li < layers.size(); li++) {
         encodeLayer(c, (int)li, T, at);
@@ -61,20 +68,33 @@ void Glimmer::encodePass(Cmd& c, MBuf ids, int T, Arg at, int wanted) {
     if (speculate) drafter.encodeContext(c, T, at, s.br, s.in, s.inSums, s.p, ropeFreq);
 }
 
+bool Glimmer::look(const std::vector<ImageSpan>& images, int end, const PrefillHooks* hooks) {
+    // The weights of the tower go in any case, also when a picture is damaged.
+    struct Rest { GlimmerVision* v; ~Rest() { if (v) v->rest(); } } rest{nullptr};
+    for (const ImageSpan& i : images) {
+        if (i.end() <= pos || i.at >= end || vision.ready(*i.image)) continue;
+        rest.v = &vision;
+        vision.look(*i.image);
+        if (hooks && hooks->progress && !hooks->progress(pos)) return false;
+    }
+    return true;
+}
+
 bool Glimmer::prefill(const int* ids, int n, const PrefillHooks* hooks, const std::vector<ImageSpan>& images) {
     const int end = pos + n;
     check(n > 0 && end <= maxSeq, "sequence too long");
-    check(images.empty(), "this model cannot see images");
+    check(images.empty() || sees(), "this model cannot see images");
+    if (!look(images, end, hooks)) return false;   // before anything else changes
     ensure(end + 3 * kStep);
     seq->cut(pos);
-    seq->append(ids, n);
+    seq->append(ids, n, images);
     bool done = true;
     for (bool ok = true; pos < end && ok;) @autoreleasepool {
         const int e = std::min(pos + kChunk, end), T = e - pos;
         memcpy(s.ids.host(), seq->history.data() + pos, T * sizeof(int));
         Cmd c;
         c.begin();
-        encodePass(c, s.ids, T, pos, e == end);
+        encodePass(c, s.ids, T, pos, e == end, images);
         // The caches still hold the state at any place in this chunk, so it need not
         // end at the marks.
         if (hooks && hooks->snapshot) {
@@ -94,6 +114,7 @@ bool Glimmer::prefill(const int* ids, int n, const PrefillHooks* hooks, const st
         if (!ok) seq->cut(pos);
         done = ok;
     }
+    vision.trim();
     return done;
 }
 

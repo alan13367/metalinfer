@@ -2,6 +2,7 @@
 #include "text/glimmer_reply.h"
 #include "text/unicode.h"
 #include <algorithm>
+#include <cstring>
 #include <ctime>
 
 namespace {
@@ -15,8 +16,11 @@ public:
         return std::make_unique<GlimmerReplyParser>(GlimmerTokens(tk), answersAtOnce(effort, tools), tools);
     }
     bool ends(int token) const override { return token == end1 || token == end2; }
+    const ImageStyle& pictures() const override { return kGlimmerImages; }
+    int placeholder() const override { return tk.specialId(kPatch); }
 
 private:
+    static constexpr const char* kPatch = "<|patch|>";
     const int end1, end2;
     /// The model always may reason. Without tools, `off` opens a message to the
     /// user for it; with tools it has to choose the recipient itself.
@@ -113,18 +117,33 @@ Prompt GlimmerFormat::render(std::vector<ChatMsg> msgs, const std::string& effor
     Prompt p;
     auto text = [&](const std::string& s) { tk.encodePlain(s, p.ids); };
     auto spec = [&](const char* s) { p.ids.push_back(tk.specialId(s)); };
+    // Like the template, contentOf() marks the place of a picture in the text.
+    // Nothing else can look like the mark, because esc() breaks it up.
+    std::vector<std::shared_ptr<const Image>> pictures;   // those marked so far, in order
+    auto show = [&](const std::string& body) {
+        size_t from = 0;
+        for (size_t at; (at = body.find(kPatch, from)) != std::string::npos; from = at + strlen(kPatch)) {
+            text(body.substr(from, at - from));
+            spec("<|image_start|>");
+            const std::shared_ptr<const Image>& image = pictures.at(p.images.size());
+            p.images.push_back({(int)p.ids.size(), image});
+            p.ids.insert(p.ids.end(), image->tokens(), placeholder());
+            spec("<|image_end|>");
+        }
+        text(body.substr(from));
+    };
     auto message = [&](const std::string& header, const std::string& body, const char* end) {
         spec("<|start|>");
         text(header);
         spec("<|message|>");
-        text(body);
+        show(body);
         spec(end);
     };
-    auto contentOf = [](const ChatMsg& m) {
+    auto contentOf = [&](const ChatMsg& m) {
         std::string s = esc(m.content);
         for (auto& part : m.more) {
-            check(!part.image, "this model cannot see images");
-            s += esc(part.text);
+            s += part.image ? kPatch : esc(part.text);
+            if (part.image) pictures.push_back(part.image);
         }
         return s;
     };

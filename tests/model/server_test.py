@@ -121,7 +121,8 @@ texts = [r["choices"][0]["message"]["content"].lower() for r in both]
 check("sees a picture", "red" in texts[0] and "blue" in texts[0] and texts[0].index("red") < texts[0].index("blue"), texts)
 check("pictures of one size are told apart", "green" in texts[1] and "red" in texts[1] and "blue" not in texts[1], texts)
 check("the first one again", texts[2] == texts[0], texts)
-check("a picture takes a token per 32x32 pixels", both[0]["usage"]["prompt_tokens"] - post(user(salt + ask, **quiet))[1]["usage"]["prompt_tokens"] == 20 * 12 + 2, both[0]["usage"])
+glimmer = "glimmer" in both[0]["model"].lower()   # a token of it covers 28x28 pixels instead of 32x32
+check("a picture takes the tokens it should", both[0]["usage"]["prompt_tokens"] - post(user(salt + ask, **quiet))[1]["usage"]["prompt_tokens"] == (23 * 14 if glimmer else 20 * 12) + 2, both[0]["usage"])
 talk = user([show(halves(blue, green)), words(salt + ask)], **quiet)
 a = stream(talk)
 talk["messages"] += [{"role": "assistant", "content": a["content"]}, {"role": "user", "content": "And which of the two is on the right? One word."}]
@@ -135,8 +136,9 @@ talk["messages"] += [{"role": "assistant", "content": "", "tool_calls": [{"id": 
 a = stream(talk)
 check("a picture from a tool", "green" in a["content"].lower() and "blue" in a["content"].lower(), a)
 large = picture(1600, 1200, lambda x, y: (x * 7 & 255, y * 5 & 255, x * y >> 8 & 255))
-sizes = [post(user([show(large, detail=d), words("Hi")], max_tokens=1, **quiet))[1]["usage"]["prompt_tokens"] for d in ("low", "auto", "high")]
-check("detail sets the size", sizes[0] < 300 < 1300 < sizes[1] < 1600 < sizes[2], sizes)
+length = lambda content: post(user(content, max_tokens=1, **quiet))[1]["usage"]["prompt_tokens"]
+sizes = [length([show(large, detail=d), words("Hi")]) - length("Hi") for d in ("low", "auto", "high")]
+check("detail sets the size", sizes[0] < 340 < 1300 < sizes[1] < 2010 < sizes[2] if glimmer else sizes[0] < 260 < 1300 < sizes[1] < 1540 < sizes[2], sizes)
 for name, url in (("a damaged picture", halves(red, blue)[:-400]), ("no picture", "data:image/png;base64,SGVsbG8="), ("a data: URL without base64", "data:image/png,abc")):
     s, r = post(user([show(url), words("Hi")], **quiet))
     check(f"400 for {name}", s == 400 and "image" in r["error"]["message"], r)
@@ -147,7 +149,7 @@ start = time.time()
 stream(user(views + [words(salt)], **quiet), stop_when=lambda _: time.time() - start > 1)
 s, r = post(user("Say OK.", **quiet))
 took = time.time() - start
-check("hanging up ends the work on pictures", s == 200 and took < 6, f"{took:.1f}s")
+check("hanging up ends the work on pictures", s == 200 and took < (10 if glimmer else 6), f"{took:.1f}s")   # one of them takes 4 s or 1.3 s
 
 replies = {}
 threads = [threading.Thread(target=lambda i=i: replies.update({i: stream(user(f"Repeat exactly: token-{i}", **quiet))})) for i in range(4)]

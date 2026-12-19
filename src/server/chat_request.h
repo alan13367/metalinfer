@@ -15,5 +15,6 @@ struct ChatRequest {
 
     /// Throws with a message for the client if the body is unusable. `defaults`
     /// holds what applies to fields the request leaves out; the seed is random.
-    static ChatRequest parse(const std::string& body, const GenParams& defaults);
+    /// `pictures`: how the model wants them.
+    static ChatRequest parse(const std::string& body, const GenParams& defaults, const ImageStyle& pictures);
 };

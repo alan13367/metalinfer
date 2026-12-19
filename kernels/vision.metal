@@ -44,19 +44,23 @@ kernel void vis_start(device const float* Y [[buffer(0)]], device const bfloat* 
     X[i] = Y[i] + float(Bias[gid.x]) + p;
 }
 
-// Layer normalisation, one simdgroup per patch.
-kernel void vis_norm(device const packed_float4* X [[buffer(0)]], device const packed_bfloat4* W [[buffer(1)]],
-                     device const packed_bfloat4* Bias [[buffer(2)]], device packed_float4* Y [[buffer(3)]], TG_ARGS) {
+// Layer normalisation of rows of `WIDTH` values, one simdgroup per patch. EPS is in
+// millionths.
+template <int WIDTH, int EPS>
+kernel void layer_norm(device const packed_float4* X [[buffer(0)]], device const packed_bfloat4* W [[buffer(1)]],
+                       device const packed_bfloat4* Bias [[buffer(2)]], device packed_float4* Y [[buffer(3)]], TG_ARGS) {
     const size_t p = tgid * nsg + sgid;
-    const int n = VW / 4 / 32;
-    float4 v[VW / 4 / 32], sum = 0, square = 0;
-    UNROLL for (int i = 0; i < n; ++i) { v[i] = float4(X[p * (VW / 4) + lane * n + i]); sum += v[i]; }
-    const float mean = simd_sum(dot(sum, 1.0f)) / VW;
+    const int n = WIDTH / 4 / 32;
+    float4 v[WIDTH / 4 / 32], sum = 0, square = 0;
+    UNROLL for (int i = 0; i < n; ++i) { v[i] = float4(X[p * (WIDTH / 4) + lane * n + i]); sum += v[i]; }
+    const float mean = simd_sum(dot(sum, 1.0f)) / WIDTH;
     UNROLL for (int i = 0; i < n; ++i) { v[i] -= mean; square += v[i] * v[i]; }
-    const float inv = rsqrt(simd_sum(dot(square, 1.0f)) / VW + 1e-6f);
+    const float inv = rsqrt(simd_sum(dot(square, 1.0f)) / WIDTH + EPS * 1e-6f);
     UNROLL for (int i = 0; i < n; ++i)
-        Y[p * (VW / 4) + lane * n + i] = v[i] * inv * float4(bfloat4(W[lane * n + i])) + float4(bfloat4(Bias[lane * n + i]));
+        Y[p * (WIDTH / 4) + lane * n + i] = v[i] * inv * float4(bfloat4(W[lane * n + i])) + float4(bfloat4(Bias[lane * n + i]));
 }
+INST("vis_norm", layer_norm<1152, 1>)
+INST("gv_norm", layer_norm<1536, 10>)
 
 // Queries, keys and values with their bias, by head: [head][patch][72]. Queries
 // and keys are rotated by the row of the patch in one half of the pairs and by
@@ -154,13 +158,18 @@ kernel void vis_gelu(device float* Y [[buffer(0)]], device const bfloat* Bias [[
     y = 0.5f * x * (1.0f + tanh(clamp(u, -20.0f, 20.0f)));
 }
 
-// The merger's activation, the exact GELU. grid = (4608, tokens)
-kernel void vis_gelu_exact(device float* Y [[buffer(0)]], device const bfloat* Bias [[buffer(1)]], uint2 gid [[thread_position_in_grid]]) {
-    device float& y = Y[(size_t)gid.y * VW * 4 + gid.x];
-    const float x = y + float(Bias[gid.x]), z = min(abs(x) * 0.7071067812f, 9.0f), t = 1.0f / (1.0f + 0.3275911f * z);
+// The GELU without an approximation in its formula.
+inline float gelu_exact(float x) {
+    const float z = min(abs(x) * 0.7071067812f, 9.0f), t = 1.0f / (1.0f + 0.3275911f * z);
     // Abramowitz and Stegun 7.1.26, good to 1.5e-7. `upper` is half of erfc.
     const float upper = 0.5f * exp(-z * z) * t * (0.254829592f + t * (-0.284496736f + t * (1.421413741f + t * (-1.453152027f + t * 1.061405429f))));
-    y = x * (x < 0 ? upper : 1.0f - upper);
+    return x * (x < 0 ? upper : 1.0f - upper);
+}
+
+// The merger's activation. grid = (4608, tokens)
+kernel void vis_gelu_exact(device float* Y [[buffer(0)]], device const bfloat* Bias [[buffer(1)]], uint2 gid [[thread_position_in_grid]]) {
+    device float& y = Y[(size_t)gid.y * VW * 4 + gid.x];
+    y = gelu_exact(y + float(Bias[gid.x]));
 }
 
 // The embeddings. grid = (2048, tokens)

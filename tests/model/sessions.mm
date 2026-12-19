@@ -79,12 +79,12 @@ int main(int argc, char** argv) {
     };
     waitForAne();
     const int V = m.vocab();
-    Tokenizer tk;
-    tk.load(argv[1]);
+    const TextSide ts(o);
     const bool qwen = familyOfDir(argv[1]) == Family::Qwen4;
-    const int pad = m.sees() ? tk.specialId("<|image_pad|>") : 0;
+    const int pad = m.sees() ? ts.format->placeholder() : 0;
     std::vector<std::shared_ptr<const Image>> pictures;   // pairs of the same size
-    for (unsigned i = 0; i < 6; i++) pictures.push_back(Image::open(testPicture(i < 2 ? 16 : i < 4 ? 24 : 9, i < 2 ? 12 : i < 4 ? 30 : 9, i)));
+    for (unsigned i = 0; i < 6; i++) 
+        pictures.push_back(Image::open(testPicture(i < 2 ? 16 : i < 4 ? 24 : 9, i < 2 ? 12 : i < 4 ? 30 : 9, i), Image::kAuto, ts.format->pictures()));
     testPositions();
     auto logits = [&] { return std::vector<float>(m.logits(), m.logits() + V); };
     auto maxDiff = [&](const std::vector<float>& a, const std::vector<float>& b) {

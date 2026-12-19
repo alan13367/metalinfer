@@ -20,11 +20,11 @@ static std::string effortOf(const Json& root) {
     return "high";
 }
 
-ChatRequest ChatRequest::parse(const std::string& body, const GenParams& defaults) {
+ChatRequest ChatRequest::parse(const std::string& body, const GenParams& defaults, const ImageStyle& pictures) {
     const Json root = parseJson(body);
     check(root.has("messages"), "messages array required");
     ChatRequest r;
-    r.messages = readMessages(root["messages"]);
+    r.messages = readMessages(root["messages"], pictures);
     r.effort = effortOf(root);
     r.params = defaults;
     r.params.seed = ((uint64_t)std::random_device{}() << 32) ^ std::random_device{}();

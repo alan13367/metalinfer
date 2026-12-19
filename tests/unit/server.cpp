@@ -25,7 +25,7 @@ static void requests() {
     GenParams d;
     d.sampling.topK = 7;
     auto r = ChatRequest::parse(R"({"messages":[{"role":"user","content":"hi"}],"temperature":0.5,"max_tokens":9,"stream":true,
-        "stream_options":{"include_usage":true},"stop":"x","seed":3,"tools":[{"name":"f"}],"reasoning_effort":"minimal","top_p":null})", d);
+        "stream_options":{"include_usage":true},"stop":"x","seed":3,"tools":[{"name":"f"}],"reasoning_effort":"minimal","top_p":null})", d, kQwen4Images);
     EXPECT_EQ(r.params.sampling.temperature, 0.5f);
     EXPECT_EQ(r.params.sampling.topK, 7);
     EXPECT_EQ(r.params.sampling.topP, 0.95f);
@@ -35,10 +35,10 @@ static void requests() {
     EXPECT_EQ(r.stop.size(), 1u);
     EXPECT_EQ(r.tools.size(), 1u);
     EXPECT_EQ(r.effort, "low");
-    r = ChatRequest::parse(R"({"messages":[{"role":"user","content":"hi"}],"tools":[{"name":"f"}],"tool_choice":"none","chat_template_kwargs":{"enable_thinking":false}})", d);
+    r = ChatRequest::parse(R"({"messages":[{"role":"user","content":"hi"}],"tools":[{"name":"f"}],"tool_choice":"none","chat_template_kwargs":{"enable_thinking":false}})", d, kQwen4Images);
     EXPECT_EQ(r.tools.size(), 0u);
     EXPECT_EQ(r.effort, "off");
-    for (const char* bad : {"{}", "[]", "{", R"({"messages":[]})", R"({"messages":[{"role":"wizard","content":"x"}]})"}) EXPECT_THROWS(ChatRequest::parse(bad, d));
+    for (const char* bad : {"{}", "[]", "{", R"({"messages":[]})", R"({"messages":[{"role":"wizard","content":"x"}]})"}) EXPECT_THROWS(ChatRequest::parse(bad, d, kQwen4Images));
 }
 
 /// Sends raw bytes in two halves and returns what the server side reads.

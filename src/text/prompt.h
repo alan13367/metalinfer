@@ -26,8 +26,9 @@ struct ChatMsg {
     std::vector<ContentPart> more = {};  // further parts after `content`
 };
 
-/// Parses an OpenAI `messages` array. Pictures have to be in it, as data: URLs.
-std::vector<ChatMsg> readMessages(const Json& messages);
+/// Parses an OpenAI `messages` array. Pictures have to be in it, as data: URLs,
+/// and are opened in the given style.
+std::vector<ChatMsg> readMessages(const Json& messages, const ImageStyle& style);
 
 struct Prompt {
     std::vector<int> ids;

@@ -5,19 +5,26 @@
 #include "text/prompt.h"
 #include <algorithm>
 
-static std::string fitted(int width, int height, int maxPixels) {
+static std::string fitted(int width, int height, int maxPixels, const ImageStyle& style = kQwen4Images) {
     int cols, rows;
-    fitTokens(width, height, maxPixels, cols, rows);
+    style.fit(width, height, maxPixels, cols, rows);
     return std::to_string(cols) + "x" + std::to_string(rows);
 }
 
-static void sizes() {   // the expected ones are from the model's own image processor
+static void sizes() {   // the expected ones are from the models' own image processors
     EXPECT_EQ(fitted(1920, 1080, Image::kAuto), "52x29");
     EXPECT_EQ(fitted(1920, 1080, Image::kHigh), "60x34");
     EXPECT_EQ(fitted(900, 700, Image::kAuto), "28x22");
     EXPECT_EQ(fitted(1, 1, Image::kAuto), "8x8");
     EXPECT_EQ(fitted(100, 20000, Image::kLow), "1x226");
     EXPECT_EQ(fitted(80, 48, Image::kAuto), "11x7");
+    EXPECT_EQ(fitted(1920, 1080, Image::kAuto, kGlimmerImages), "59x33");
+    EXPECT_EQ(fitted(1920, 1080, Image::kHigh, kGlimmerImages), "69x39");
+    EXPECT_EQ(fitted(900, 700, Image::kAuto, kGlimmerImages), "32x25");
+    EXPECT_EQ(fitted(4000, 3000, Image::kHigh, kGlimmerImages), "73x55");
+    EXPECT_EQ(fitted(10, 12, Image::kAuto, kGlimmerImages), "1x1");
+    EXPECT_EQ(fitted(100, 20000, Image::kLow, kGlimmerImages), "1x258");
+    EXPECT_EQ(fitted(42, 42, Image::kAuto, kGlimmerImages), "2x2");   // of two that fit as well, the larger
 }
 
 static void resizing() {
@@ -29,6 +36,8 @@ static void resizing() {
     for (size_t i = 0; i < lines.size(); i++) lines[i] = i / 3 % 2 ? 255 : 0;
     const auto grey = resizeRgb(lines, 64, 64, 16, 16);
     EXPECT_EQ(std::abs(grey[(8 * 16 + 8) * 3] - 127) <= 2, true);
+    const auto flatToo = resizeRgb(flat, 40, 30, 64, 20, true);
+    EXPECT_EQ(std::count(flatToo.begin(), flatToo.end(), 77), 64 * 20 * 3);
 }
 
 static const std::string kPng = base64Decode(   // two red pixels above two blue ones
@@ -82,7 +91,9 @@ static void messages() {
     EXPECT_EQ(base64Decode("aGVs\nbG8="), "hello");
     EXPECT_EQ(base64Decode(base64("any bytes\xff")), "any bytes\xff");
     const std::string url = "data:image/tiff;base64," + base64(testPicture(30, 20, 1));
-    auto parse = [](const std::string& content) { return readMessages(parseJson("[{\"role\":\"user\",\"content\":" + content + "}]")).at(0); };
+    auto parse = [](const std::string& content, const ImageStyle& style = kQwen4Images) {
+        return readMessages(parseJson("[{\"role\":\"user\",\"content\":" + content + "}]"), style).at(0);
+    };
     auto tokens = [](const ContentPart& p) { return p.image ? p.image->tokens() : 0; };
 
     ChatMsg m = parse(R"([{"type":"image_url","image_url":{"url":")" + url + R"("}},{"type":"text","text":"What is it?"}])");
@@ -94,6 +105,9 @@ static void messages() {
     EXPECT_EQ(m.content, "A");
     EXPECT_EQ(tokens(m.more[0]), 19 * 13);
     EXPECT_EQ(tokens(m.more[1]), 600);
+    m = parse(R"([{"type":"image_url","image_url":{"url":")" + url + R"("}}])", kGlimmerImages);
+    EXPECT_EQ(tokens(m.more[0]), 35 * 23);
+    EXPECT_EQ(m.more[0].image->pixels().size(), 35u * 23 * 28 * 28 * 3);
     m = parse(R"([{"type":"image_url","image_url":{"url":"https://example.com/a.png"}}])");   // is not fetched
     EXPECT_EQ(m.content, "[image omitted: this model server does not download images]");
     EXPECT_EQ(m.more.size(), 0u);

@@ -21,6 +21,7 @@ void Glimmer::load(const std::string& dir, const ModelOptions& options) {
     ropeTheta = t["rope_parameters"]["rope_theta"].asNum();
     maxSeq = std::min(maxSeq, t["max_position_embeddings"].asInt());
     ws.open(dir);
+    if (ws.has("vision_projection.weight")) vision.open(dir, root);
     speculate = options.speculate && options.draft.size();
     if (speculate) drafter.open(options.draft, nVocab);
     allocState();
@@ -83,7 +84,7 @@ void Glimmer::loadWeights() {
 
 void Glimmer::loadPipelines() {
     auto p = [](const char* n) { return Metal::get().pipe(n); };
-    ps = {p("gl_embed"), p("gl_norm"), p("gl_act"), p("gl_prep"), p("gl_attn_step"), p("gl_attn_many"), p("df_tap"), p("gl_limit")};
+    ps = {p("gl_embed"), p("gl_norm"), p("gl_act"), p("gl_prep"), p("gl_attn_step"), p("gl_attn_many"), p("df_tap"), p("gl_limit"), p("gl_image")};
     ops.load();
     if (speculate) drafter.loadPipelines();
 }

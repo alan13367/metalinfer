@@ -137,13 +137,12 @@ int runForce(const Options& o) {
     std::vector<ImageSpan> images;   // one per --image, at the runs of placeholders in the prompt
     if (o.images.size()) {
         check(m.sees(), "this model cannot see images");
-        Tokenizer tk;
-        tk.load(o.model);
+        const TextSide ts(o);
         auto at = prompt.begin();
         for (auto& path : o.images) {
-            at = std::find(at, prompt.end(), tk.specialId("<|image_pad|>"));
-            images.push_back({int(at - prompt.begin()), Image::open(readFile(path))});
-            check(images.back().end() <= (int)prompt.size(), "the prompt has too few <|image_pad|> tokens for " + path);
+            at = std::find(at, prompt.end(), ts.format->placeholder());
+            images.push_back({int(at - prompt.begin()), Image::open(readFile(path), Image::kAuto, ts.format->pictures())});
+            check(images.back().end() <= (int)prompt.size(), "the prompt has too few placeholders for " + path);
             at += images.back().image->tokens();
         }
     }

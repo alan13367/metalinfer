@@ -51,11 +51,11 @@ int runGen(const Options& o) {
     std::string text = o.args[0];
     struct stat st {};
     if (stat(text.c_str(), &st) == 0 && S_ISREG(st.st_mode)) text = readFile(text);
-    std::vector<std::shared_ptr<const Image>> images;
-    for (auto& path : o.images) images.push_back(Image::open(readFile(path)));
     GenParams gp = genParams(o);
     if (!gp.maxNew) gp.maxNew = 512;
     const TextSide ts(o);
+    std::vector<std::shared_ptr<const Image>> images;
+    for (auto& path : o.images) images.push_back(Image::open(readFile(path), Image::kAuto, ts.format->pictures()));
     const std::unique_ptr<Model> model = loadModel(o, gp.draft != 0, o.ane);
     Model& m = *model;
     SessionCache cache(m);
@@ -102,7 +102,7 @@ int runChat(const Options& o) {
         if (t.compare(0, 7, "/image ") == 0) {
             try {
                 check(m.sees(), "this model cannot see images");
-                images.push_back(Image::open(readFile(droppedPath(trimWS(t.substr(7))))));
+                images.push_back(Image::open(readFile(droppedPath(trimWS(t.substr(7)))), Image::kAuto, ts.format->pictures()));
                 printf("(%d tokens, sent with your next message)\n", images.back()->tokens());
             } catch (const std::exception& e) { printf("(%s)\n", e.what()); }
             continue;
