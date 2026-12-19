@@ -1,6 +1,6 @@
 // The prefill path: chunks of up to kChunk tokens.
-#include "model/model.h"
-#include "model/internal.h"
+#include "qwen4/qwen4.h"
+#include "qwen4/internal.h"
 #include <algorithm>
 #include <future>
 
@@ -17,14 +17,14 @@ void encodeTiled(Cmd& c, const Tiled& p, MBuf w, MBuf sb, MBuf x, MBuf y, int M,
     }
 }
 
-void Model::encodeChunkHC(Cmd& c, const HcW& h, int T, bool write) {
+void Qwen4::encodeChunkHC(Cmd& c, const HcW& h, int T, bool write) {
     c.run(ps.hcNorm, {s.x, s.br, s.dn, h.norm, s.nrm}, {write}, (size_t)T * 4, 8);
     c.barrier();
     encodeChunkMix(c, h, T);
 }
 
 /// The hyper-connection after its norm.
-void Model::encodeChunkMix(Cmd& c, const HcW& h, int T) {
+void Qwen4::encodeChunkMix(Cmd& c, const HcW& h, int T) {
     encodeTiled(c, qmm.wide, h.down.w, h.down.sb, s.nrm, s.dn, 288, 8192, 288, T);
     c.barrier();
     c.bind(pf.hcAct, {s.dn}, {});
@@ -39,7 +39,7 @@ void Model::encodeChunkMix(Cmd& c, const HcW& h, int T) {
 
 /// The PLE block reads and updates the full residual. `write`: the last block's
 /// output has yet to be added to it.
-void Model::encodePle(Cmd& c, int li, int T, int at, bool write) {
+void Qwen4::encodePle(Cmd& c, int li, int T, int at, bool write) {
     const LayerW& L = layers[li];
     encodeTiled(c, qmm.proj, L.ple.proj.w, L.ple.proj.sb, s.plE, s.plP, 10240, 2048, 10240, T);
     if (write) c.run(ps.hcNorm, {s.x, s.br, s.dn, L.ahc.norm, s.nrm}, {1}, (size_t)T * 4, 8);
@@ -52,7 +52,7 @@ void Model::encodePle(Cmd& c, int li, int T, int at, bool write) {
 }
 
 /// Attention between its two matrices: from s.p to s.gy.
-void Model::encodeMixer(Cmd& c, int li, int T, int at) {
+void Qwen4::encodeMixer(Cmd& c, int li, int T, int at) {
     const LayerW& L = layers[li];
     if (L.full) encodeAttn(c, li, T, at, at + T);
     else {
@@ -69,7 +69,7 @@ void Model::encodeMixer(Cmd& c, int li, int T, int at) {
 }
 
 /// The 8 experts of every token, and the gate of the shared one.
-void Model::encodeRouting(Cmd& c, int li, int T) {
+void Qwen4::encodeRouting(Cmd& c, int li, int T) {
     const MoeW& m = layers[li].moe;
     c.run(pf.dot, {m.sgate.w, m.sgate.sb, s.mxd, s.sg}, {}, T, 1);
     c.run(one.topk, {s.rl, s.idx, s.sc}, {}, T, 1);
@@ -80,7 +80,7 @@ void Model::encodeRouting(Cmd& c, int li, int T) {
 }
 
 /// The experts up to their activations.
-void Model::encodeExperts(Cmd& c, int li) {
+void Qwen4::encodeExperts(Cmd& c, int li) {
     const MoeW& m = layers[li].moe;
     c.barrier();
     c.bind(pf.xglu, {m.glu.w, m.glu.sb, s.mxd, s.act, s.ord, s.task}, {});
@@ -89,7 +89,7 @@ void Model::encodeExperts(Cmd& c, int li) {
 }
 
 /// The rest of the experts: the block's output, s.br.
-void Model::encodeExpertsOut(Cmd& c, int li, int T) {
+void Qwen4::encodeExpertsOut(Cmd& c, int li, int T) {
     const MoeW& m = layers[li].moe;
     c.bind(pf.xdown, {m.down.w, m.down.sb, s.act, s.xout, s.ord, s.task}, {});
     c.indirect(pf.xdown, s.args.at(12), 4);
@@ -99,7 +99,7 @@ void Model::encodeExpertsOut(Cmd& c, int li, int T) {
     c.barrier();
 }
 
-void Model::encodeChunk(Cmd& c, int li, int T, int at, bool write) {
+void Qwen4::encodeChunk(Cmd& c, int li, int T, int at, bool write) {
     const LayerW& L = layers[li];
     const QMat &proj = L.full ? L.attn.proj : L.gdn.proj, &out = L.full ? L.attn.o : L.gdn.o;
     if (L.ple.on) {
@@ -125,7 +125,7 @@ void Model::encodeChunk(Cmd& c, int li, int T, int at, bool write) {
     encodeExpertsOut(c, li, T);
 }
 
-bool Model::prefill(const int* ids, int n, const PrefillHooks* hooks, const std::vector<ImageSpan>& images) {
+bool Qwen4::prefill(const int* ids, int n, const PrefillHooks* hooks, const std::vector<ImageSpan>& images) {
     const int end = pos + n;
     check(n > 0 && end <= maxSeq, "sequence too long");
     // Before anything else changes, because a damaged picture ends it here. The

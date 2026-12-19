@@ -1,11 +1,11 @@
-#include "model/config.h"
+#include "qwen4/config.h"
 #include "base/file.h"
 #include "base/json.h"
 
-ModelConfig ModelConfig::load(const std::string& dir) {
+Qwen4Config Qwen4Config::load(const std::string& dir) {
     Json root = parseJson(readFile(dir + "/config.json"));
     const Json& t = root.has("text_config") ? root["text_config"] : root;
-    ModelConfig c;
+    Qwen4Config c;
     auto gi = [&](const char* k, int d) { return t.has(k) ? (int)t[k].asNum() : d; };
     c.hidden = gi("hidden_size", 2048);
     c.nLayers = gi("num_hidden_layers", 40);

@@ -47,34 +47,10 @@ static std::string decodeValue(const std::string& raw, const std::string& kind) 
     return jsonStr(raw);
 }
 
-ReplyParser::ReplyParser(ReplyTokens tokens, bool thinking, const Json* tools)
-    : tokens_(tokens), tools_(tools && tools->type == Json::Arr && tools->size() ? tools : nullptr),
-      thinking_(thinking), rng_(((uint64_t)std::random_device{}() << 32) ^ std::random_device{}()) {}
+ReplyParser::ReplyParser(const Json* tools)
+    : tools_(tools && tools->type == Json::Arr && tools->size() ? tools : nullptr),
+      rng_(((uint64_t)std::random_device{}() << 32) ^ std::random_device{}()) {}
 
-void ReplyParser::feed(int token, const std::string& text) {
-    if (thinking_) {
-        if (token == tokens_.thinkEnd) thinking_ = false;
-        else if (text.size()) onReasoning(text);
-    } else if (state_ == Text) {
-        if (tools_ && token == tokens_.callOpen) {
-            space_.clear();
-            buf_.clear();
-            state_ = Head;
-        } else content(text);
-    } else if (token == tokens_.callClose) {
-        finishCall();
-    } else {
-        buf_ += text;
-        while (advance()) {}
-    }
-}
-
-void ReplyParser::end() {
-    if (state_ != Text) finishCall();
-}
-
-/// Whitespace around the answer is an artefact of the format: it is held
-/// back until more text follows.
 void ReplyParser::content(const std::string& piece) {
     std::string t = space_ + piece, body = trimWS(t, !started_, false), kept = trimWS(body, false, true);
     if (kept.empty()) { space_ = started_ ? t : ""; return; }
@@ -83,23 +59,7 @@ void ReplyParser::content(const std::string& piece) {
     onContent(kept);
 }
 
-void ReplyParser::args(const std::string& json) { onArgs(calls_ - 1, json); }
-
-bool ReplyParser::advance() {
-    switch (state_) {
-        case Head: return readHead();
-        case Params: return readParam();
-        case Value: return readValue();
-        default: return false;
-    }
-}
-
-/// <function=NAME>
-bool ReplyParser::readHead() {
-    const size_t a = buf_.find("<function="), e = a == std::string::npos ? a : buf_.find('>', a);
-    if (e == std::string::npos) return false;
-    std::string name = trimWS(buf_.substr(a + 10, e - a - 10));
-    buf_.erase(0, e + 1);
+void ReplyParser::beginCall(const std::string& name) {
     props_ = nullptr;
     for (const Json& t : tools_->arr) {
         const Json& f = t.has("function") ? t["function"] : t;
@@ -112,58 +72,13 @@ bool ReplyParser::readHead() {
     onCall(calls_++, id, name);
     nargs_ = 0;
     args("{");
-    state_ = Params;
-    return true;
 }
 
-/// <parameter=NAME>, or the end of the call.
-bool ReplyParser::readParam() {
-    const size_t a = buf_.find("<parameter="), f = buf_.find("</function>");
-    if (f < a) { state_ = Done; return false; }
-    const size_t e = a == std::string::npos ? a : buf_.find(">\n", a);
-    if (e == std::string::npos) return false;
-    const std::string key = buf_.substr(a + 11, e - a - 11);
-    buf_.erase(0, e + 1);   // keeps the newline, so that an empty value still ends in "\n</parameter>"
+void ReplyParser::beginArg(const std::string& key) {
     const Json* schema = props_ ? props_->find(key) : nullptr;
     kind_ = schema ? typeOf(*schema) : "";
     isString_ = kind_ == "string";
     args((nargs_++ ? ", " : "") + jsonStr(key) + ": " + (isString_ ? "\"" : ""));
-    first_ = true;
-    state_ = Value;
-    return true;
 }
 
-/// The value up to "\n</parameter>".
-bool ReplyParser::readValue() {
-    static const std::string kEnd = "\n</parameter>";
-    if (first_) {
-        // buf_ starts with the newline that ends the tag.
-        if (buf_.size() < kEnd.size() && kEnd.compare(0, buf_.size(), buf_) == 0) return false;
-        if (buf_.compare(0, kEnd.size(), kEnd) != 0) buf_.erase(0, 1);
-        first_ = false;
-    }
-    const size_t e = buf_.find(kEnd);
-    if (e != std::string::npos) {
-        args(isString_ ? jsonEscape(buf_.substr(0, e)) + "\"" : decodeValue(buf_.substr(0, e), kind_));
-        buf_.erase(0, e + kEnd.size());
-        state_ = Params;
-        return true;
-    }
-    if (isString_) {   // everything that cannot be the start of the end tag
-        size_t keep = std::min(buf_.size(), kEnd.size() - 1);
-        while (keep && buf_.compare(buf_.size() - keep, keep, kEnd, 0, keep) != 0) keep--;
-        if (buf_.size() > keep) args(jsonEscape(buf_.substr(0, buf_.size() - keep)));
-        buf_.erase(0, buf_.size() - keep);
-    }
-    return false;
-}
-
-void ReplyParser::finishCall() {
-    if (state_ == Value) args(isString_ ? jsonEscape(buf_) + "\"" : decodeValue(buf_, kind_));
-    const bool nameless = state_ == Head;
-    if (!nameless) args("}");
-    state_ = Text;
-    space_.clear();
-    if (nameless) content("<tool_call>" + buf_);   // not a call after all: show it rather than lose it
-    buf_.clear();
-}
+void ReplyParser::endArg(const std::string& text) { args(isString_ ? jsonEscape(text) + "\"" : decodeValue(text, kind_)); }

@@ -124,10 +124,14 @@ void SessionCache::makeRoom(Session* s, Session* keep, int N) {
     }
 }
 
+size_t SessionCache::maxSnapshots() const {
+    return std::min((size_t)limits.snapshots, std::max((size_t)4, limits.snapshotBytes / m.snapBytes()));
+}
+
 SessionCache::Blob SessionCache::blob(Session* cur) {
     for (;;) {
         for (auto& b : blobs) if (b.use_count() == 1) return b;
-        if ((int)blobs.size() < limits.snapshots) {
+        if (blobs.size() < maxSnapshots()) {
             blobs.push_back(std::make_shared<MBuf>(Metal::get().allocNow(m.snapBytes())));
             return blobs.back();
         }

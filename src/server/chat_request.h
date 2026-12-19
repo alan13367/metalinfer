@@ -8,7 +8,7 @@
 struct ChatRequest {
     std::vector<ChatMsg> messages;
     Json tools;                        // null if there are none or they are turned off
-    std::string effort;                // as renderPrompt() takes it
+    std::string effort;                // as ChatFormat::render() takes it
     GenParams params;
     std::vector<std::string> stop;
     bool stream = false, includeUsage = false;

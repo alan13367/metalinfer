@@ -1,7 +1,7 @@
 #pragma once
 #include "engine/params.h"
 #include "engine/session_cache.h"
-#include "text/prompt.h"
+#include "text/chat_format.h"
 #include "text/tokenizer.h"
 #include <functional>
 #include <string>
@@ -29,4 +29,4 @@ struct GenHooks {
 };
 
 /// Answers a prompt, reusing cached conversations.
-GenResult generate(Model& m, SessionCache& cache, const Tokenizer& tk, const Prompt& prompt, const GenParams& gp, const GenHooks& on = {});
+GenResult generate(Model& m, SessionCache& cache, const Tokenizer& tk, const ChatFormat& format, const Prompt& prompt, const GenParams& gp, const GenHooks& on = {});

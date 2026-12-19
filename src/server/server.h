@@ -4,6 +4,7 @@
 #include "server/console.h"
 #include "server/http.h"
 #include "server/turn_queue.h"
+#include "text/chat_format.h"
 #include <atomic>
 #include <string>
 
@@ -14,7 +15,7 @@ public:
     /// `defaults` applies to what a request leaves open.
     /// After `idleSec` without a request the weights leave memory until the next
     /// one; 0 keeps them.
-    Server(Model& model, const Tokenizer& tokenizer, std::string modelName, const GenParams& defaults, double idleSec, Console& console);
+    Server(Model& model, const Tokenizer& tokenizer, const ChatFormat& format, std::string modelName, const GenParams& defaults, double idleSec, Console& console);
 
     /// Serves until the process ends.
     void run(const std::string& host, int port);
@@ -22,6 +23,7 @@ public:
 private:
     Model& model;
     const Tokenizer& tokenizer;
+    const ChatFormat& format;
     const std::string modelName;
     const GenParams defaults;
     const double idleSec;

@@ -1,12 +1,13 @@
 // Reads the checkpoint and prepares everything the passes need.
-#include "model/model.h"
-#include "model/internal.h"
+#include "qwen4/qwen4.h"
+#include "qwen4/internal.h"
 #include <algorithm>
 #include <cmath>
 
-void Model::load(const std::string& dir, const ModelOptions& options) {
+void Qwen4::load(const std::string& dir, const ModelOptions& options) {
     maxSeq = options.maxContext / 4 * 4;   // whole key blocks
-    cfg = ModelConfig::load(dir);
+    cfg = Qwen4Config::load(dir);
+    nVocab = cfg.vocab;
     check(cfg.hidden == 2048 && cfg.hcCount == 4 && cfg.hcLowrank == 256 && cfg.nHeads == 16 && cfg.nKVHeads == 2 &&
               cfg.headDim == 256 && cfg.linKHeads == 16 && cfg.linVHeads == 32 && cfg.linKDim == 128 && cfg.linVDim == 128 &&
               cfg.nExperts == 256 && cfg.topK == 8 && cfg.moeInter == 512 && cfg.sharedInter == 512 && cfg.convKernel == 4 &&
@@ -26,7 +27,7 @@ void Model::load(const std::string& dir, const ModelOptions& options) {
     if (options.weights) wake();
 }
 
-void Model::wake() {
+void Qwen4::wake() {
     if (weightsIn) return;
     loadWeights();
     Metal::get().wire();
@@ -34,7 +35,7 @@ void Model::wake() {
     if (useAne) offload.start(layers, cfg.nLayers, kChunk);
 }
 
-void Model::sleep() {
+void Qwen4::sleep() {
     if (!weightsIn) return;
     weightsIn = false;
     if (lastPass.cb) lastPass.wait();
@@ -53,7 +54,7 @@ void Model::sleep() {
     ws.release();
 }
 
-void Model::loadWeights() {
+void Qwen4::loadWeights() {
     const std::string P = "language_model.model.";
     embed = ws.load(P + "embed_tokens.weight", 2048, 8, 64);
     lmHead = ws.load("language_model.lm_head.weight", 2048, 6, 64);
@@ -87,7 +88,7 @@ void Model::loadWeights() {
     ws.run();
 }
 
-HcW Model::loadHc(const std::string& prefix) {
+HcW Qwen4::loadHc(const std::string& prefix) {
     HcW h;
     h.down = ws.matrix(288, 8192, 8, 64);   // 256 mix rows, 4 inject rows (none in the final mixer), padding
     int r = ws.addRows(h.down, prefix + "input_mix_weight_down.weight");
@@ -98,7 +99,7 @@ HcW Model::loadHc(const std::string& prefix) {
     return h;
 }
 
-MoeW Model::loadMoe(const std::string& prefix) {
+MoeW Qwen4::loadMoe(const std::string& prefix) {
     MoeW m;
     m.router = ws.loadRaw(prefix + "gate.weight");
     m.glu = ws.matrix(256 * 512 * 2, 2048, 4, 64);
@@ -113,7 +114,7 @@ MoeW Model::loadMoe(const std::string& prefix) {
     return m;
 }
 
-AttnW Model::loadAttn(const std::string& prefix) {
+AttnW Qwen4::loadAttn(const std::string& prefix) {
     AttnW a;
     a.proj = ws.matrix(9856, 2048, 8, 64);
     int r = ws.addRows(a.proj, prefix + "q_proj.weight");
@@ -128,7 +129,7 @@ AttnW Model::loadAttn(const std::string& prefix) {
     return a;
 }
 
-GdnW Model::loadGdn(const std::string& prefix) {
+GdnW Qwen4::loadGdn(const std::string& prefix) {
     GdnW g;
     g.proj = ws.matrix(12352, 2048, 8, 64);
     int r = ws.addRows(g.proj, prefix + "in_proj_qkv.weight");
@@ -145,7 +146,7 @@ GdnW Model::loadGdn(const std::string& prefix) {
     return g;
 }
 
-PleW Model::loadPle(const std::string& prefix) {
+PleW Qwen4::loadPle(const std::string& prefix) {
     PleW pw;
     pw.on = true;
     const std::string ep = prefix + "ple_embedding.";
@@ -176,7 +177,7 @@ PleW Model::loadPle(const std::string& prefix) {
     return pw;
 }
 
-void Model::loadPipelines() {
+void Qwen4::loadPipelines() {
     auto p = [](const std::string& n) { return Metal::get().pipe(n); };
     auto family = [&](const std::string& t) {
         return Pipes{p("proj" + t), p("head" + t), p("hc_down" + t), p("oproj" + t), p("hc_up" + t), p("gdn_proj" + t), p("router" + t),

@@ -1,11 +1,11 @@
 // Buffers, sequences and state snapshots.
-#include "model/model.h"
-#include "model/internal.h"
+#include "qwen4/qwen4.h"
+#include "qwen4/internal.h"
 #include <algorithm>
 #include <cstring>
 
 /// Buffers that live only within one stage share one arena of T tokens.
-void Model::layoutArena(Scratch& s, MBuf arena, size_t T) {
+void Qwen4::layoutArena(Scratch& s, MBuf arena, size_t T) {
     auto share = [&](std::initializer_list<std::pair<MBuf*, size_t>> parts) {
         size_t off = 0;
         for (auto& p : parts) { *p.first = arena.at(off * T * F); off += p.second; }
@@ -19,7 +19,7 @@ void Model::layoutArena(Scratch& s, MBuf arena, size_t T) {
     share({{&s.up, 8192}});
 }
 
-void Model::allocState() {
+void Qwen4::allocState() {
     auto al = [&](size_t floats) { return MBuf(Metal::get().alloc(floats * F)); };
     const size_t T = kChunk;
     s.x = al(T * 8192); s.nrm = al(T * 8192); s.dn = al(T * 288); s.mxd = al(T * 2048); s.br = al(T * 2048);
@@ -53,7 +53,7 @@ void Model::allocState() {
     pleRing = al((size_t)kPleRing * 8192);
 }
 
-void Model::clearState() {
+void Qwen4::clearState() {
     replays = 0;
     mtpPos = 0;
     for (size_t i = 0; i < layers.size(); i++) {
@@ -65,13 +65,13 @@ void Model::clearState() {
     memset((float*)pleRing.host() + (size_t)(kPleRing - 9) * 8192, 0, (size_t)9 * 8192 * F);
 }
 
-void Model::reset() {
+void Qwen4::reset() {
     pos = 0;
     seq->cut(0);
     clearState();
 }
 
-void Model::attach(Sequence* to) {
+void Qwen4::attach(Sequence* to) {
     if (seq == to) return;
     seq = to;
     pos = 0;
@@ -80,13 +80,7 @@ void Model::attach(Sequence* to) {
     dropAhead();   // encoded against the other cache
 }
 
-void Model::detach(Sequence* q) {
-    if (seq != q) return;
-    attach(&own);
-    reset();
-}
-
-void Model::ensure(int tokens) {
+void Qwen4::ensure(int tokens) {
     tokens = std::min(tokens, maxSeq + 2 * kStep);
     if (tokens <= seq->cap) return;
     int cap = 8192;
@@ -114,7 +108,7 @@ void Model::ensure(int tokens) {
 }
 
 /// Calls f(live buffer, live offset, bytes) for every piece of state at `at`.
-template <class Fn> void Model::statePieces(int at, Fn f) const {
+template <class Fn> void Qwen4::statePieces(int at, Fn f) const {
     const size_t row = 8192 * F;
     for (size_t i = 0; i < layers.size(); i++) {
         if (layers[i].full) {
@@ -127,13 +121,13 @@ template <class Fn> void Model::statePieces(int at, Fn f) const {
     for (int j = 1; j <= 9; j++) f(pleRing, ((at - j) & (kPleRing - 1)) * row, row);
 }
 
-size_t Model::snapBytes() const {
+size_t Qwen4::snapBytes() const {
     size_t n = 0;
     statePieces(0, [&](const MBuf&, size_t, size_t bytes) { n += bytes; });
     return n;
 }
 
-void Model::encodeState(Cmd& c, MBuf blob, int at, bool save) {
+void Qwen4::encodeState(Cmd& c, MBuf blob, int at, bool save) {
     c.finish();
     id<MTLBlitCommandEncoder> e = [c.cb blitCommandEncoder];
     size_t off = blob.off;
@@ -145,7 +139,7 @@ void Model::encodeState(Cmd& c, MBuf blob, int at, bool save) {
     [e endEncoding];
 }
 
-void Model::save(MBuf blob) {
+void Qwen4::save(MBuf blob) {
     Cmd c;
     c.begin();
     encodeSettle(c);
@@ -153,7 +147,7 @@ void Model::save(MBuf blob) {
     c.wait();
 }
 
-void Model::restore(MBuf blob, int at) {
+void Qwen4::restore(MBuf blob, int at) {
     check(at <= (int)seq->history.size() && at <= seq->cap, "snapshot beyond the sequence");
     replays = 0;
     mtpPos = at;

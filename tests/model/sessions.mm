@@ -4,18 +4,15 @@
 //
 //   build/tests/sessions <model-dir> [seed] [rounds] [ane]
 #include "base/simd.h"
+#include "cli/session.h"
 #include "engine/session_cache.h"
 #include "expect.h"
 #include "picture.h"
-#include "text/tokenizer.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <random>
 #include <unistd.h>
-
-extern unsigned char kernels_metal[];
-extern unsigned int kernels_metal_len;
 
 typedef std::vector<int> Ids;
 
@@ -69,17 +66,23 @@ int main(int argc, char** argv) {
     auto random = [&](int a, int b) { return std::uniform_int_distribution<int>(a, b)(rng); };
     auto text = [&](int n) { Ids t(n); for (int& x : t) x = random(0, 50000); return t; };
 
-    Metal::get().init((const char*)kernels_metal, kernels_metal_len);
-    Model m;
     const bool ane = argc > 4;   // prefill shared with the Neural Engine
-    m.load(argv[1], {.maxContext = 16384, .ane = ane});
-    const double t0 = nowSec();
-    while (ane && !m.shared() && nowSec() - t0 < 180) { usleep(100000); m.keepResident(); }
-    EXPECT_EQ(m.shared(), ane);
-    const int V = m.config().vocab;
+    Options o;
+    o.model = argv[1];
+    o.context = 16384;
+    const std::unique_ptr<Model> model = loadModel(o, true, ane);
+    Model& m = *model;
+    auto waitForAne = [&] {   // the two processors round differently
+        const double t0 = nowSec();
+        while (ane && !m.shared() && nowSec() - t0 < 180) { usleep(100000); m.keepResident(); }
+        EXPECT_EQ(m.shared(), ane);
+    };
+    waitForAne();
+    const int V = m.vocab();
     Tokenizer tk;
     tk.load(argv[1]);
-    const int pad = tk.specialId("<|image_pad|>");
+    const bool qwen = familyOfDir(argv[1]) == Family::Qwen4;
+    const int pad = m.sees() ? tk.specialId("<|image_pad|>") : 0;
     std::vector<std::shared_ptr<const Image>> pictures;   // pairs of the same size
     for (unsigned i = 0; i < 6; i++) pictures.push_back(Image::open(testPicture(i < 2 ? 16 : i < 4 ? 24 : 9, i < 2 ? 12 : i < 4 ? 30 : 9, i)));
     testPositions();
@@ -90,21 +93,28 @@ int main(int argc, char** argv) {
         return d;
     };
 
-    {   // Resuming from a snapshot repeats the same computation exactly.
+    {   // Resuming from a snapshot repeats the same computation. Exactly, if chunks
+        // end at the marks, which those of Glimmer do not.
         SessionCache cache(m);
         const Ids a = text(5000), b = text(3000);
         cache.start(a, {1234});
         const auto first = logits();
         cache.start(b, {});
         EXPECT_EQ(cache.start(a, {1234}).reused, 4999);
-        EXPECT_EQ(maxDiff(first, logits()), 0.0);
+        EXPECT_EQ(maxDiff(first, logits()) <= (qwen ? 0.0 : 0.5), true);
+        m.sleep();
+        EXPECT_EQ(m.awake(), false);
+        m.wake();
+        waitForAne();
+        EXPECT_EQ(cache.start(a, {1234}).reused, 4999);
+        EXPECT_EQ(maxDiff(first, logits()) <= (qwen ? 0.0 : 0.5), true);
         Ids edited(a.begin(), a.begin() + 2500);
         const Ids tail = text(500);
         edited.insert(edited.end(), tail.begin(), tail.end());
         EXPECT_EQ(cache.start(edited, {1234}).reused, 1234);
     }
 
-    {   // Pictures of one size have the same tokens, but must not be taken for each other.
+    if (m.sees()) {   // Pictures of one size have the same tokens, but must not be taken for each other.
         SessionCache cache(m);
         Talk a{text(600), {}}, b;
         b = a;
@@ -145,7 +155,7 @@ int main(int argc, char** argv) {
         }
         Ids& talk = talks[k].ids;
         const std::vector<ImageSpan>& images = talks[k].images;
-        for (int i = random(-2, 2); i > 0; i--) talks[k].show(pictures[(size_t)random(0, 5)], pad);
+        for (int i = m.sees() ? random(-2, 2) : 0; i > 0; i--) talks[k].show(pictures[(size_t)random(0, 5)], pad);
         const Ids more = text(random(1, 1800));
         talk.insert(talk.end(), more.begin(), more.end());
 

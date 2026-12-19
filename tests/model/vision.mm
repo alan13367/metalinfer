@@ -6,7 +6,7 @@
 // Writes <out>.rgb, the resized pixels, and <out>.f32, the embeddings.
 #include "base/file.h"
 #include "expect.h"
-#include "model/vision.h"
+#include "qwen4/vision.h"
 #include "picture.h"
 #include <algorithm>
 #include <cmath>

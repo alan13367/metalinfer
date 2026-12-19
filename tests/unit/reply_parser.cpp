@@ -1,13 +1,13 @@
-#include "text/reply_parser.h"
+#include "text/qwen4_reply.h"
 #include "expect.h"
 
-static const ReplyTokens kTokens(1, 2, 3);   // </think>, <tool_call>, </tool_call>
+static const Qwen4Tokens kTokens(1, 2, 3);   // </think>, <tool_call>, </tool_call>
 
 /// Runs a reply through the parser. Control tokens are written \1, \2 and \3;
 /// all other text arrives in pieces of `piece` bytes.
 static std::string parse(const std::string& reply, const Json* tools, size_t piece, bool thinking = false) {
     std::string reasoning, content, calls;
-    ReplyParser p(kTokens, thinking, tools);
+    Qwen4ReplyParser p(kTokens, thinking, tools);
     p.onReasoning = [&](const std::string& s) { reasoning += s; };
     p.onContent = [&](const std::string& s) { content += s; };
     p.onCall = [&](int, const std::string&, const std::string& name) { calls += "|" + name; };

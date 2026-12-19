@@ -14,7 +14,8 @@
 class SessionCache {
 public:
     struct Limits {
-        int snapshots = 12;        // ~67 MB each
+        int snapshots = 12;        // at most, 67 MB each for Qwen4, 124 MB for Muse Glimmer
+        size_t snapshotBytes = (size_t)900 << 20;   // fewer if they are large, but at least 4
         int spareTokens = 65536;   // cache for other sessions next to one full context
         int sessions = 8;
     };
@@ -68,4 +69,5 @@ private:
     /// A state buffer nobody uses, made by dropping the least useful snapshot
     /// once the budget is spent.
     Blob blob(Session* cur);
+    size_t maxSnapshots() const;
 };

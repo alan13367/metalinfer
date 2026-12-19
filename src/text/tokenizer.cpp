@@ -3,11 +3,64 @@
 #include "base/file.h"
 #include "base/json.h"
 #include "text/unicode.h"
+#include <algorithm>
 #include <climits>
 #include <cstring>
+#include <filesystem>
 #include <queue>
 
 void Tokenizer::load(const std::string& dir) {
+    std::error_code e;
+    if (std::filesystem::exists(dir + "/tiktoken.model", e)) loadTiktoken(dir);
+    else loadHuggingFace(dir);
+}
+
+/// tokenizer.json writes every byte as a printable character: the printable ones
+/// of Latin-1 stand for themselves, the others are numbered from 256 on.
+static std::string decodeBytes(const std::string& s) {
+    static const std::vector<int> table = [] {
+        std::vector<int> t(512, -1);
+        int next = 256;
+        for (int b = 0; b < 256; b++) {
+            const bool plain = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || b >= 174;
+            t[plain ? b : next++] = b;
+        }
+        return t;
+    }();
+    std::string out;
+    for (size_t i = 0; i < s.size();) {
+        auto [cp, len] = utf8Decode(s.data(), s.size(), i);
+        check(cp < table.size() && table[cp] >= 0, "tokenizer.json: not a byte-level vocabulary");
+        out += (char)table[cp];
+        i += (size_t)len;
+    }
+    return out;
+}
+
+void Tokenizer::loadHuggingFace(const std::string& dir) {
+    const Json root = parseJson(readFile(dir + "/tokenizer.json"));
+    const Json &vocab = root["model"]["vocab"], &added = root["added_tokens"];
+    // The only pattern known here; another one would split words wrongly without a warning.
+    check(root["pre_tokenizer"]["pretokenizers"][0]["pattern"]["Regex"].asStr().find("[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}") != std::string::npos,
+          "tokenizer.json: unknown split pattern");
+    cased = true;
+    int size = 0;
+    for (auto& kv : vocab.obj) size = std::max(size, kv.second.asInt() + 1);
+    for (auto& t : added.arr) size = std::max(size, t["id"].asInt() + 1);
+    idBytes.assign(size, "");
+    ranks.reserve(vocab.obj.size());
+    for (auto& kv : vocab.obj) {
+        const int id = kv.second.asInt();
+        idBytes[id] = decodeBytes(kv.first);
+        ranks.emplace(idBytes[id], id);
+    }
+    for (auto& t : added.arr) {
+        idBytes[t["id"].asInt()] = t["content"].str;
+        specials.emplace(t["content"].str, t["id"].asInt());
+    }
+}
+
+void Tokenizer::loadTiktoken(const std::string& dir) {
     std::string bj = readFile(dir + "/tokenizer_config.json");
     Json cfg = parseJson(bj);
     std::string model = readFile(dir + "/tiktoken.model");
@@ -139,6 +192,79 @@ static std::vector<std::pair<int, int>> pretokenize(const std::vector<uint32_t>&
     return out;
 }
 
+/// The pattern of Llama 4 and Muse Glimmer. With A = [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]
+/// and B = [\p{Ll}\p{Lm}\p{Lo}\p{M}], its branches in order:
+//  [^\r\n\p{L}\p{N}]? A* B+ (?i:'s|'t|'re|'ve|'m|'ll|'d)?
+//  |[^\r\n\p{L}\p{N}]? A+ B* (?i:'s|'t|'re|'ve|'m|'ll|'d)?
+//  |\p{N}{1,3}
+//  | ?[^\s\p{L}\p{N}]+[\r\n/]*
+//  |\s*[\r\n]+
+//  |\s+(?!\S)
+//  |\s+
+static std::vector<std::pair<int, int>> pretokenizeCased(const std::vector<uint32_t>& C) {
+    enum : uint8_t { kA = 1, kB = 2, kLetter = 4, kNumber = 8, kSpace = 16, kBreak = 32 };
+    const int n = (int)C.size();
+    std::vector<uint8_t> is(n);
+    for (int i = 0; i < n; i++) {
+        const uint32_t c = C[i];
+        if (uniIsLetterOrMark(c)) {
+            const bool mark = uniIsMark(c);
+            is[i] = (mark ? 0 : kLetter) | (mark || !uniIsLower(c) ? kA : 0) | (mark || !uniIsUpper(c) ? kB : 0);
+        } else if (uniIsNumber(c)) is[i] = kNumber;
+        else if (c == '\r' || c == '\n') is[i] = kSpace | kBreak;
+        else if (uniIsWS(c)) is[i] = kSpace;
+    }
+    auto run = [&](int i, uint8_t kind) { while (i < n && (is[i] & kind)) i++; return i; };
+    auto contraction = [&](int i) {
+        if (i >= n || C[i] != '\'') return i;
+        for (const char* s : {"s", "t", "re", "ve", "m", "ll", "d"}) {
+            const int L = (int)strlen(s);
+            int k = 0;
+            while (k < L && i + 1 + k < n && (C[i + 1 + k] | 32) == (uint32_t)s[k]) k++;
+            if (k == L) return i + 1 + L;
+        }
+        return i;
+    };
+    // The end of the first or second branch without its prefix, or -1.
+    auto lowerWord = [&](int i) {
+        for (int b = run(i, kA); b >= i; b--)   // A* gives back until a B follows
+            if (b < n && (is[b] & kB)) return contraction(run(b, kB));
+        return -1;
+    };
+    auto upperWord = [&](int i) {
+        const int a = run(i, kA);
+        return a > i ? contraction(run(a, kB)) : -1;
+    };
+    std::vector<std::pair<int, int>> out;
+    for (int i = 0; i < n;) {
+        const bool prefix = !(is[i] & (kLetter | kNumber | kBreak));
+        int e = prefix ? lowerWord(i + 1) : -1;
+        if (e < 0) e = lowerWord(i);
+        if (e < 0 && prefix) e = upperWord(i + 1);
+        if (e < 0) e = upperWord(i);
+        if (e < 0 && (is[i] & kNumber)) e = std::min(run(i, kNumber), i + 3);
+        if (e < 0) {
+            const int from = C[i] == ' ' ? i + 1 : i;
+            int k = from;
+            while (k < n && !(is[k] & (kSpace | kLetter | kNumber))) k++;
+            if (k > from) {
+                while (k < n && ((is[k] & kBreak) || C[k] == '/')) k++;
+                e = k;
+            }
+        }
+        if (e < 0) {   // only white space is left
+            const int w = run(i, kSpace);
+            int last = w;
+            while (last > i && !(is[last - 1] & kBreak)) last--;
+            e = last > i ? last : w == n || w - i < 2 ? w : w - 1;
+        }
+        e = std::max(e, i + 1);
+        out.push_back({i, e});
+        i = e;
+    }
+    return out;
+}
+
 /// Joins neighbouring parts of a word, always the pair with the lowest rank and
 /// the leftmost of equals, until no pair is a token. Parts form a linked list
 /// over the word and candidate pairs wait in a heap, so long words without
@@ -190,7 +316,7 @@ void Tokenizer::encodePlain(const std::string& text, std::vector<int>& out) cons
         i += len;
     }
     boff.push_back((int)text.size());
-    for (auto& pr : pretokenize(cps)) {
+    for (auto& pr : cased ? pretokenizeCased(cps) : pretokenize(cps)) {
         bpe(std::string_view(text).substr(boff[pr.first], boff[pr.second] - boff[pr.first]), out);
     }
 }

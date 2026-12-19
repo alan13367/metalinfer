@@ -3,6 +3,7 @@
 #include "base/json.h"
 #include "cli/commands.h"
 #include "cli/settings.h"
+#include "text/family.h"
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -10,7 +11,7 @@
 
 namespace fs = std::filesystem;
 
-static const char* kOriginal = "Qwen4-35B-A3B-oQ4e-mtp";
+static const char* kFirst = "Qwen4-35B-A3B-oQ4e-mtp";   // the default if there are several
 
 static std::string lower(std::string s) {
     for (char& c : s) c = (char)tolower((unsigned char)c);
@@ -24,48 +25,54 @@ static bool hasWeights(const fs::path& dir) {
     return false;
 }
 
-bool isSupported(const std::string& dir) {
-    std::error_code e;
-    const std::string config = dir + "/config.json";
-    if (!fs::exists(config, e) || !hasWeights(dir)) return false;
-    try {
-        const Json j = parseJson(readFile(config));
-        const Json *type = j.find("model_type"), *q = j.find("quantization");
-        if (!type || type->asStr() != "qwen4_moe" || !q || !q->has("bits") || (*q)["bits"].asInt() != 4) return false;
-        const Json* head = q->find("language_model.lm_head");   // 6 bits sets the oQ4e recipe apart
-        return head && head->has("bits") && (*head)["bits"].asInt() == 6;
-    } catch (const std::exception&) {
-        return false;
-    }
-}
+bool isSupported(const std::string& dir) { return familyOfDir(dir) != Family::None && hasWeights(dir); }
 
-std::vector<LocalModel> findModels() {
-    std::vector<LocalModel> found;
+/// Calls f(directory, name) for every directory where models may be.
+template <class Fn> static void eachDirectory(Fn f) {
     auto entries = [](const fs::path& dir) {
         std::vector<fs::path> out;
         std::error_code e;
         for (auto& d : fs::directory_iterator(dir, e))
             if (d.is_directory(e)) out.push_back(d.path());
+        std::sort(out.begin(), out.end());
         return out;
-    };
-    auto add = [&](const fs::path& dir, const std::string& name) {
-        if (!isSupported(dir.string())) return;
-        for (auto& m : found) if (m.name == name) return;
-        found.push_back({name, dir.string()});
     };
     const fs::path home = homeDir();
     for (const fs::path& root : {home / "Models", home / ".lmstudio/models"})
         for (auto& a : entries(root)) {   // <model> or <owner>/<model>
-            add(a, a.filename().string());
-            for (auto& b : entries(a)) add(b, b.filename().string());
+            f(a, a.filename().string());
+            for (auto& b : entries(a)) f(b, b.filename().string());
         }
     for (auto& repo : entries(home / ".cache/huggingface/hub")) {   // models--<owner>--<model>/snapshots/<commit>
         const std::string n = repo.filename().string();
         if (n.compare(0, 8, "models--") == 0)
-            for (auto& commit : entries(repo / "snapshots")) add(commit, n.substr(n.rfind("--") + 2));
+            for (auto& commit : entries(repo / "snapshots")) f(commit, n.substr(n.rfind("--") + 2));
     }
+}
+
+std::string findDraft(const std::string& model) {
+    if (familyOfDir(model) != Family::Glimmer) return "";   // the others bring their own
+    const Json target = parseJson(readFile(model + "/config.json"));
+    std::string found;
+    eachDirectory([&](const fs::path& dir, const std::string&) {
+        std::error_code e;
+        if (found.size() || !fs::exists(dir / "config.json", e) || !hasWeights(dir)) return;
+        try {
+            if (isGlimmerDraft(parseJson(readFile(dir / "config.json")), target)) found = dir.string();
+        } catch (const std::exception&) {}   // not for us
+    });
+    return found;
+}
+
+std::vector<LocalModel> findModels() {
+    std::vector<LocalModel> found;
+    eachDirectory([&](const fs::path& dir, const std::string& name) {
+        if (!isSupported(dir.string())) return;
+        for (auto& m : found) if (m.name == name) return;
+        found.push_back({name, dir.string()});
+    });
     std::sort(found.begin(), found.end(), [](auto& a, auto& b) {
-        const bool x = a.name == kOriginal, y = b.name == kOriginal;
+        const bool x = a.name == kFirst, y = b.name == kFirst;
         return x != y ? x : a.name < b.name;
     });
     return found;
@@ -88,17 +95,18 @@ LocalModel pickModel(const std::vector<LocalModel>& models, const std::string& n
 static std::string fallbackModel() {
     const Settings s = Settings::load();
     if (s.model.size()) {
-        check(isSupported(s.model), "the chosen model is gone: " + s.model + "\nchoose another with: qwen-mlx use <name>");
+        check(isSupported(s.model), "the chosen model is gone: " + s.model + "\nchoose another with: metalinfer use <name>");
         return s.model;
     }
     const auto models = findModels();
-    check(!models.empty(), fmt("no model found. Download it (33 GB) with:\n"
-                               "  hf download mlx-community/%s --local-dir ~/Models/mlx-community/%s", kOriginal, kOriginal));
+    check(!models.empty(), "no model found. Download one, for example with:\n"
+                           "  hf download mlx-community/Qwen4-35B-A3B-oQ4e-mtp --local-dir ~/Models/mlx-community/Qwen4-35B-A3B-oQ4e-mtp      (33 GB)\n"
+                           "  hf download mlx-community/Muse-Glimmer-1.5-30B-oQ4e --local-dir ~/Models/mlx-community/Muse-Glimmer-1.5-30B-oQ4e  (21 GB)");
     return models[0].path;
 }
 
 std::string resolveModel(const std::string& asked) {
-    const char* env = getenv("QWEN_MLX_MODEL");
+    const char* env = getenv("METALINFER_MODEL");
     const std::string want = asked.size() ? asked : env ? env : "";
     if (want.empty()) return fallbackModel();
     std::error_code e;
@@ -109,13 +117,18 @@ std::string resolveModel(const std::string& asked) {
 
 int runModels(const Options&) {
     const std::string chosen = resolveModel("");
-    for (auto& m : findModels()) printf("%s %s\n    %s\n", m.path == chosen ? "*" : " ", m.name.c_str(), m.path.c_str());
-    printf("* is the default; change it with: qwen-mlx use <name>\n");
+    for (auto& m : findModels()) {
+        printf("%s %s\n    %s\n", m.path == chosen ? "*" : " ", m.name.c_str(), m.path.c_str());
+        if (familyOfDir(m.path) != Family::Glimmer) continue;
+        const std::string draft = findDraft(m.path);
+        printf("    draft model: %s\n", draft.empty() ? "none, see the README; generation would be about three times as fast" : draft.c_str());
+    }
+    printf("* is the default; change it with: metalinfer use <name>\n");
     return 0;
 }
 
 int runUse(const Options& o) {
-    check(o.args.size() == 1, "usage: qwen-mlx use <name or directory>");
+    check(o.args.size() == 1, "usage: metalinfer use <name or directory>");
     Settings s = Settings::load();
     s.model = resolveModel(o.args[0]);
     check(isSupported(s.model), "the engine cannot run " + s.model);

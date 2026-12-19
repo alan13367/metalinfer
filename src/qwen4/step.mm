@@ -1,10 +1,10 @@
 // The step path: passes of up to kStep tokens, used to generate. One token runs
 // on dot-product kernels ("_one"), several on the matrix units ("_multi").
-#include "model/model.h"
-#include "model/internal.h"
+#include "qwen4/qwen4.h"
+#include "qwen4/internal.h"
 #include <algorithm>
 
-void Model::encodeMul(Cmd& c, Mul kind, const QMat& w, MBuf x, MBuf y, int T, int rows, MBuf ring, MBuf conv, Arg at) {
+void Qwen4::encodeMul(Cmd& c, Mul kind, const QMat& w, MBuf x, MBuf y, int T, int rows, MBuf ring, MBuf conv, Arg at) {
     if (T == 1) {
         switch (kind) {
             case kProj: c.run(one.proj, {w.w, w.sb, x, y}, {2048, rows}, rows / 32, 4); break;
@@ -24,7 +24,7 @@ void Model::encodeMul(Cmd& c, Mul kind, const QMat& w, MBuf x, MBuf y, int T, in
     }
 }
 
-void Model::encodeHC(Cmd& c, const HcW& h, int T, bool write) {
+void Qwen4::encodeHC(Cmd& c, const HcW& h, int T, bool write) {
     c.run(ps.hcNorm, {s.x, s.br, s.dn, h.norm, s.nrm}, {write}, T * 4, 8);
     c.barrier();
     encodeMul(c, kDown, h.down, s.nrm, s.dn, T, 288);
@@ -35,7 +35,7 @@ void Model::encodeHC(Cmd& c, const HcW& h, int T, bool write) {
 }
 
 /// Mixture of experts: s.mxd to the branch output s.br.
-void Model::encodeMoe(Cmd& c, const MoeW& m, int T) {
+void Qwen4::encodeMoe(Cmd& c, const MoeW& m, int T) {
     c.run(pf.dot, {m.sgate.w, m.sgate.sb, s.mxd, s.sg}, {}, T, 1);
     if (T == 1) {
         c.run(one.router, {m.router, s.mxd, s.rl}, {}, 32, 4);
@@ -65,7 +65,7 @@ void Model::encodeMoe(Cmd& c, const MoeW& m, int T) {
 
 /// Attention proper: projections in s.p to gated head outputs in s.gy. `limit`
 /// is the longest context the encoded pass has to handle.
-void Model::encodeAttn(Cmd& c, int li, int T, Arg at, int limit) {
+void Qwen4::encodeAttn(Cmd& c, int li, int T, Arg at, int limit) {
     const AttnW& a = layers[li].attn;
     const bool batch = T > kStep, sparse = needsSparse(limit);
     c.run(ps.attnPrep, {s.p, a.qn, a.kn, ropeFreq, s.q, seq->k[li], seq->v[li], seq->rotary}, {at}, (size_t)T * 18, 1);
@@ -96,13 +96,13 @@ void Model::encodeAttn(Cmd& c, int li, int T, Arg at, int limit) {
     c.run(limit > 64 ? ps.attnStep : ps.attnShort, {s.q, seq->k[li], seq->v[li], s.p, s.gy, s.sel}, {at, sparse ? 513 : 0}, (size_t)T * 16, limit > 64 ? 16 : 4);
 }
 
-void Model::encodeGdnStep(Cmd& c, int li, int T, MBuf replay) {
+void Qwen4::encodeGdnStep(Cmd& c, int li, int T, MBuf replay) {
     const GdnW& g = layers[li].gdn;
     c.bind(ps.gdnStep, {s.p, gdnState[li], g.aExp, g.dt, g.normW, s.gy, gdnReplay[li]}, {T, replay});
     c.groupsOf(ps.gdnStep, 32, 16);
 }
 
-void Model::encodeLayer(Cmd& c, int li, int T, Arg at, int limit, bool write) {
+void Qwen4::encodeLayer(Cmd& c, int li, int T, Arg at, int limit, bool write) {
     const LayerW& L = layers[li];
     if (L.ple.on) {
         // The PLE block reads and updates the full residual.
@@ -136,7 +136,7 @@ void Model::encodeLayer(Cmd& c, int li, int T, Arg at, int limit, bool write) {
     encodeMoe(c, L.moe, T);
 }
 
-void Model::encodeStep(Cmd& c, int T, int limit, bool allLogits) {
+void Qwen4::encodeStep(Cmd& c, int T, int limit, bool allLogits) {
     encodeInputs(c, in[kStepInputs], T);
     for (int li = 0; li < cfg.nLayers; li++) encodeLayer(c, li, T, s.par, limit, li > 0);
     encodeHC(c, mixer, T, true);
@@ -147,7 +147,7 @@ void Model::encodeStep(Cmd& c, int T, int limit, bool allLogits) {
 
 /// Values an already encoded pass reads when it runs: the position, then the
 /// GDN updates it has to apply first.
-void Model::setPassArgs() {
+void Qwen4::setPassArgs() {
     int* p = (int*)s.par.host();
     p[0] = pos;
     p[2] = replays;
@@ -155,7 +155,7 @@ void Model::setPassArgs() {
 }
 
 /// Applies the pending GDN updates, so that gdnState is the live state.
-void Model::encodeSettle(Cmd& c) {
+void Qwen4::encodeSettle(Cmd& c) {
     if (!replays) return;
     int* p = (int*)s.settle.host();
     p[0] = replays;
@@ -166,7 +166,7 @@ void Model::encodeSettle(Cmd& c) {
     replays = 0;
 }
 
-void Model::step(const int* ids, int T) {
+void Qwen4::step(const int* ids, int T) {
     check(T >= 1 && T <= kStep && pos + T <= maxSeq + kStep, "bad step");
     ensure(pos + 3 * kStep);   // this pass, and the next one with its drafts
     if (speculate && pos + T - mtpPos > kHidden) flushMtp(ids[0]);
@@ -201,7 +201,7 @@ void Model::step(const int* ids, int T) {
     stepT = T;
 }
 
-void Model::commit(int accepted) {
+void Qwen4::commit(int accepted) {
     check(accepted >= 1 && accepted <= stepT, "bad accept count");
     replays = accepted;
     replaySlot ^= 1;

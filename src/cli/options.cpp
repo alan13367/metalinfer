@@ -21,10 +21,11 @@ Options Options::parse(int argc, char** argv) {
         else if (a == "--no-think") o.effort = "off";
         else if (a == "--effort") o.effort = value();
         else if (a == "--greedy") o.gen.sampling.greedy = true;
-        else if (a == "--temp") o.gen.sampling.temperature = (float)atof(value());
-        else if (a == "--topk") o.gen.sampling.topK = atoi(value());
-        else if (a == "--topp") o.gen.sampling.topP = (float)atof(value());
+        else if (a == "--temp") o.gen.sampling.temperature = (float)atof(value()), o.setTemperature = true;
+        else if (a == "--topk") o.gen.sampling.topK = atoi(value()), o.setTopK = true;
+        else if (a == "--topp") o.gen.sampling.topP = (float)atof(value()), o.setTopP = true;
         else if (a == "--max") o.gen.maxNew = atoi(value());
+        else if (a == "--draft-model") o.draftModel = value();
         else if (a == "--draft") o.gen.draft = atoi(value());
         else if (a == "--seed") o.gen.seed = strtoull(value(), nullptr, 10);
         else if (a == "--idle") o.idleMinutes = atof(value());
@@ -42,9 +43,9 @@ Options Options::parse(int argc, char** argv) {
             o.given.insert(o.given.end(), argv + first, argv + i + 1);
     }
     if (o.command.empty()) o.command = "help";
-    check(o.effort == "xhigh" || o.effort == "high" || o.effort == "low" || o.effort == "off", "--effort takes xhigh, high, low or off");
+    check(o.effort == "xhigh" || o.effort == "high" || o.effort == "medium" || o.effort == "low" || o.effort == "off", "--effort takes xhigh, high, medium, low or off");
     check(o.context >= 4096 && o.context <= 1 << 20, "--ctx takes 4096 to 1048576 tokens");
-    check(o.gen.draft >= 0 && o.gen.draft <= 7, "--draft takes 0 to 7");
+    check(o.gen.draft >= -1 && o.gen.draft <= 7, "--draft takes 0 to 7");
     check(o.idleMinutes >= 0, "--idle takes minutes, or 0 for never");
     return o;
 }
@@ -52,7 +53,7 @@ Options Options::parse(int argc, char** argv) {
 int Options::intArg(size_t index, int fallback) const { return index < args.size() ? atoi(args[index].c_str()) : fallback; }
 
 void printUsage() {
-    printf("usage: qwen-mlx <command> [options]\n"
+    printf("usage: metalinfer <command> [options]\n"
            "\n"
            "  chat                          talk to the model in the terminal\n"
            "  launch opencode|qwen|pi ...   run a coding agent on the server that is running\n"
@@ -64,11 +65,12 @@ void printUsage() {
            "  gen <prompt|file> [--chat]    one completion, 512 tokens unless --max says otherwise;\n"
            "                                --image FILE shows it a picture, and may be repeated\n"
            "\n"
-           "  --model M     a name from `models`, part of one, or a directory; also $QWEN_MLX_MODEL\n"
+           "  --model M     a name from `models`, part of one, or a directory; also $METALINFER_MODEL\n"
            "  --ctx N       context length (default 262144)\n"
-           "  --effort E    reasoning effort: xhigh, high, low, off (--no-think)\n"
+           "  --effort E    reasoning effort: xhigh, high, medium, low, off (--no-think)\n"
            "  --max N  --temp T  --topk K  --topp P  --seed S  --greedy   sampling\n"
-           "  --draft K     most tokens the draft head proposes per pass, 1 to 7 (default 6); 0: no drafts\n"
+           "  --draft K     most tokens drafted per pass, 1 to 7; 0: no drafts\n"
+           "  --draft-model DIR   for Muse Glimmer; without it, one that fits is looked for\n"
            "  --no-ane      read prompts with the GPU alone: 2 GB less memory, but slower\n"
            "  --idle MIN    server: free the model's memory after MIN idle minutes (default 30), 0: never\n"
            "  --lazy        server: load the model with the first request\n"

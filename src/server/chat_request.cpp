@@ -15,6 +15,7 @@ static std::string effortOf(const Json& root) {
     if (on && on->type == Json::Bool && !on->b) return "off";
     if (e == "off" || e == "none") return "off";
     if (e == "low" || e == "minimal") return "low";
+    if (e == "medium") return "medium";
     if (e == "xhigh" || e == "max") return "xhigh";
     return "high";
 }

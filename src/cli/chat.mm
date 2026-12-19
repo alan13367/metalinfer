@@ -3,7 +3,6 @@
 #include "cli/session.h"
 #include "engine/generate.h"
 #include "base/file.h"
-#include "text/reply_parser.h"
 #include "text/unicode.h"
 #include <algorithm>
 #include <cstdio>
@@ -19,9 +18,9 @@ static void printStats(const GenResult& g) {
 }
 
 /// Streams to the terminal, reasoning dimmed.
-static GenResult printReply(Model& m, SessionCache& cache, const Tokenizer& tk, const Prompt& p, const GenParams& gp, bool thinking, ChatMsg* out = nullptr) {
+static GenResult printReply(Model& m, SessionCache& cache, const TextSide& ts, const Prompt& p, const GenParams& gp, const std::string& effort, ChatMsg* out = nullptr) {
     const bool tty = isatty(1);
-    ReplyParser parser(ReplyTokens(tk), thinking, nullptr);
+    const std::unique_ptr<ReplyParser> parser = ts.format->parser(effort);
     bool dim = false;
     auto show = [&](const std::string& t, bool faint) {
         if (tty && faint != dim) fputs(faint ? "\033[2m" : "\033[0m\n\n", stdout);
@@ -30,11 +29,11 @@ static GenResult printReply(Model& m, SessionCache& cache, const Tokenizer& tk, 
         fwrite(t.data(), 1, t.size(), stdout);
         fflush(stdout);
     };
-    parser.onReasoning = [&](const std::string& t) { show(t, true); if (out) out->reasoning += t; };
-    parser.onContent = [&](const std::string& t) { show(t, false); if (out) out->content += t; };
+    parser->onReasoning = [&](const std::string& t) { show(t, true); if (out) out->reasoning += t; };
+    parser->onContent = [&](const std::string& t) { show(t, false); if (out) out->content += t; };
     GenHooks on;
-    on.token = [&](int tok, const std::string& t) { parser.feed(tok, t); return true; };
-    GenResult g = generate(m, cache, tk, p, gp, on);
+    on.token = [&](int tok, const std::string& t) { parser->feed(tok, t); return true; };
+    GenResult g = generate(m, cache, ts.tokenizer, *ts.format, p, gp, on);
     if (dim && tty) fputs("\033[0m", stdout);
     return g;
 }
@@ -54,16 +53,15 @@ int runGen(const Options& o) {
     if (stat(text.c_str(), &st) == 0 && S_ISREG(st.st_mode)) text = readFile(text);
     std::vector<std::shared_ptr<const Image>> images;
     for (auto& path : o.images) images.push_back(Image::open(readFile(path)));
-    GenParams gp = o.gen;
+    GenParams gp = genParams(o);
     if (!gp.maxNew) gp.maxNew = 512;
-    Tokenizer tk;
-    tk.load(o.model);
-    Model m;
-    loadModel(m, o, gp.draft > 0, o.ane);
+    const TextSide ts(o);
+    const std::unique_ptr<Model> model = loadModel(o, gp.draft != 0, o.ane);
+    Model& m = *model;
     SessionCache cache(m);
     check(images.empty() || m.sees(), "this model cannot see images");
     if (o.chat || images.size()) {   // the prompt as one user turn of the chat template
-        printStats(printReply(m, cache, tk, renderPrompt(tk, {userMessage(text, images)}, o.effort), gp, o.effort != "off"));
+        printStats(printReply(m, cache, ts, ts.format->render({userMessage(text, images)}, o.effort), gp, o.effort));
         return 0;
     }
     GenHooks on;
@@ -72,7 +70,7 @@ int runGen(const Options& o) {
         fflush(stdout);
         return true;
     };
-    printStats(generate(m, cache, tk, {tk.encode(text, false), {}}, gp, on));
+    printStats(generate(m, cache, ts.tokenizer, *ts.format, {ts.tokenizer.encode(text, false), {}}, gp, on));
     return 0;
 }
 
@@ -87,14 +85,14 @@ static std::string droppedPath(const std::string& typed) {
 }
 
 int runChat(const Options& o) {
-    Tokenizer tk;
-    tk.load(o.model);
-    Model m;
-    loadModel(m, o, o.gen.draft > 0, o.ane);
+    const TextSide ts(o);
+    const GenParams gp = genParams(o);
+    const std::unique_ptr<Model> model = loadModel(o, gp.draft != 0, o.ane);
+    Model& m = *model;
     SessionCache cache(m);
     std::vector<ChatMsg> hist;
     std::vector<std::shared_ptr<const Image>> images;   // for the next message
-    printf("qwen-mlx chat, %d tokens of context. /image FILE shows a picture, /reset clears the history, /quit exits.\n", m.maxContext());
+    printf("metalinfer chat, %d tokens of context. /image FILE shows a picture, /reset clears the history, /quit exits.\n", m.maxContext());
     std::string line;
     while (printf("\n> "), fflush(stdout), std::getline(std::cin, line)) {
         const std::string t = trimWS(line);
@@ -111,14 +109,14 @@ int runChat(const Options& o) {
         }
         hist.push_back(userMessage(line, images));
         images.clear();
-        const Prompt p = renderPrompt(tk, hist, o.effort);
+        const Prompt p = ts.format->render(hist, o.effort);
         if ((int)p.ids.size() >= m.maxContext()) {
             printf("(the context is full, /reset to start over)\n");
             hist.pop_back();
             continue;
         }
         ChatMsg reply{"assistant", "", ""};
-        printStats(printReply(m, cache, tk, p, o.gen, o.effort != "off", &reply));
+        printStats(printReply(m, cache, ts, p, gp, o.effort, &reply));
         hist.push_back(reply);
     }
     return 0;

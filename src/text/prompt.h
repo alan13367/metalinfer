@@ -34,9 +34,3 @@ struct Prompt {
     std::vector<int> marks;   // good places for a state snapshot
     std::vector<ImageSpan> images = {};
 };
-
-/// Renders a conversation up to the start of the next reply, token for token
-/// like the model's own encoding_qwen4.py.
-/// effort: xhigh | high | low | off. tools: an OpenAI `tools` array or null.
-/// Message text is encoded as plain text, so it cannot inject control tokens.
-Prompt renderPrompt(const Tokenizer& tk, std::vector<ChatMsg> msgs, const std::string& effort, const Json* tools = nullptr);

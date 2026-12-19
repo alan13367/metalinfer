@@ -3,7 +3,7 @@
 #include <vector>
 
 /// The parts of config.json that describe the text model.
-struct ModelConfig {
+struct Qwen4Config {
     int hidden = 2048;
     int nLayers = 40;
     int nHeads = 16;
@@ -34,5 +34,5 @@ struct ModelConfig {
     std::vector<int> pleLayers;    // 0-based layer indices carrying a PLE block
     int pleEos = 248044;
 
-    static ModelConfig load(const std::string& dir);
+    static Qwen4Config load(const std::string& dir);
 };

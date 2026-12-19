@@ -2,6 +2,7 @@
 #include "cli/options.h"
 #include "cli/settings.h"
 #include "expect.h"
+#include "text/family.h"
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -21,16 +22,16 @@ static std::string failure(auto f) {
 }
 
 static Options parse(std::vector<std::string> args) {
-    std::vector<char*> argv = {(char*)"qwen-mlx"};
+    std::vector<char*> argv = {(char*)"metalinfer"};
     for (auto& a : args) argv.push_back(a.data());
     return Options::parse((int)argv.size(), argv.data());
 }
 
 int main() {
-    char tmp[] = "/tmp/qwen-mlx-test.XXXXXX";
+    char tmp[] = "/tmp/metalinfer-test.XXXXXX";
     const fs::path home = mkdtemp(tmp);
     setenv("HOME", home.c_str(), 1);
-    unsetenv("QWEN_MLX_MODEL");
+    unsetenv("METALINFER_MODEL");
     EXPECT_EQ(failure([] { resolveModel(""); }).find("hf download") != std::string::npos, true);
 
     const std::string good = R"({"model_type":"qwen4_moe","quantization":{"bits":4,"language_model.lm_head":{"bits":6}}})";
@@ -51,6 +52,43 @@ int main() {
     EXPECT_EQ(failure([&] { pickModel(models, "qwen4"); }).find("several") != std::string::npos, true);
     EXPECT_EQ(failure([&] { pickModel(models, "nope"); }).find("no model called") != std::string::npos, true);
 
+    // Muse Glimmer, its draft model, and some that only look like them.
+    const std::string shape = R"("text_config":{"hidden_size":6656,"intermediate_size":19968,"num_attention_heads":32,"num_key_value_heads":2,"head_dim":128,)"
+                              R"("num_hidden_layers":52,"vocab_size":202048})";
+    auto glimmer = [&](const std::string& quantization, std::string text) {
+        return R"({"model_type":"muse_glimmer","quantization":)" + quantization + "," + text + "}";
+    };
+    const std::string mixed = R"({"bits":4,"group_size":64,"mode":"affine","language_model.lm_head":{"bits":6,"group_size":64}})";
+    auto family = [](const std::string& config) { return (int)familyOf(parseJson(config)); };
+    EXPECT_EQ(family(glimmer(mixed, shape)), (int)Family::Glimmer);
+    EXPECT_EQ(family(glimmer(R"({"bits":8,"group_size":64})", shape)), (int)Family::None);
+    EXPECT_EQ(family(glimmer(R"({"bits":4,"group_size":64,"x":{"bits":3,"group_size":64}})", shape)), (int)Family::None);
+    EXPECT_EQ(family(glimmer(R"({"bits":4,"group_size":32})", shape)), (int)Family::None);
+    EXPECT_EQ(family(glimmer(mixed, R"("text_config":{"hidden_size":4096})")), (int)Family::None);
+    EXPECT_EQ(family(good), (int)Family::Qwen4);
+    auto draft = [](int layers) {
+        return R"({"architectures":["DFlash2DraftModel"],"model_type":"qwen3","hidden_size":6656,"vocab_size":202048,"intermediate_size":19968,)"
+               R"("num_attention_heads":32,"num_key_value_heads":8,"head_dim":128,"num_target_layers":)" + std::to_string(layers) +
+               R"(,"dflash_config":{"block_size":16,"conv_kernel_size":2,"conv_group_size":16,"selector_rank":256,"selector_top_k":16},)"
+               R"("quantization":{"bits":4,"group_size":64}})";
+    };
+    const std::string large = (home / "Models/c/Glimmer").string();
+    fakeModel(large, glimmer(mixed, shape));
+    EXPECT_EQ(findDraft(large), "");
+    fakeModel(home / "Models/c/A-Draft", draft(48));   // for another model
+    EXPECT_EQ(findDraft(large), "");
+    fakeModel(home / "Models/c/B-Draft", draft(52));
+    EXPECT_EQ(findDraft(large), (home / "Models/c/B-Draft").string());
+    EXPECT_EQ(findDraft(models[0].path), "");
+    EXPECT_EQ((int)findModels().size(), 4);   // draft models do not run by themselves
+    fs::remove_all(home / "Models/c");
+
+    // Settings saved under the engine's old name still count, until new ones are saved.
+    fs::create_directories(home / ".config/qwen-mlx");
+    std::ofstream(home / ".config/qwen-mlx/settings.json") << R"({"port":8123})";
+    EXPECT_EQ(Settings::load().port, 8123);
+    fs::remove_all(home / ".config/qwen-mlx");
+
     // Which default wins: the command line, the environment, `use`, the first.
     EXPECT_EQ(resolveModel(""), models[0].path);
     Settings s = Settings::load();
@@ -60,7 +98,7 @@ int main() {
     s.save();
     EXPECT_EQ(Settings::load().port, 9000);
     EXPECT_EQ(resolveModel(""), models[1].path);
-    setenv("QWEN_MLX_MODEL", "tuned", 1);
+    setenv("METALINFER_MODEL", "tuned", 1);
     EXPECT_EQ(resolveModel(""), models[2].path);
     EXPECT_EQ(resolveModel(models[0].path), models[0].path);
 

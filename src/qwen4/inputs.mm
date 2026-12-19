@@ -1,6 +1,6 @@
 // Inputs of a pass: token embeddings and the n-gram table rows.
-#include "model/model.h"
-#include "model/internal.h"
+#include "qwen4/qwen4.h"
+#include "qwen4/internal.h"
 #include <algorithm>
 #include <atomic>
 #include <cstring>
@@ -8,7 +8,7 @@
 #include <thread>
 #include <unistd.h>
 
-Model::Ngram Model::ngramAt(const std::vector<int>& tokens, int i) const {
+Qwen4::Ngram Qwen4::ngramAt(const std::vector<int>& tokens, int i) const {
     // Cut at the last end-of-sequence.
     const int eos = cfg.pleEos;
     Ngram tok = {tokens[i], eos, eos};
@@ -19,7 +19,7 @@ Model::Ngram Model::ngramAt(const std::vector<int>& tokens, int i) const {
     return tok;
 }
 
-void Model::ngramRows(const PleW& pw, const Ngram& tok, NgramRow* out) {
+void Qwen4::ngramRows(const PleW& pw, const Ngram& tok, NgramRow* out) {
     const int64_t h2 = tok[0] * pw.mult[0] ^ tok[1] * pw.mult[1], h3 = h2 ^ tok[2] * pw.mult[2];
     for (int h = 0; h < 16; h++) {
         int64_t row = (h < 8 ? h2 : h3) % pw.sizes[h] + pw.offs[h];
@@ -30,7 +30,7 @@ void Model::ngramRows(const PleW& pw, const Ngram& tok, NgramRow* out) {
 
 /// Reads the rows of n tokens of the next step, from its token `first` on. Those
 /// that draft() has read already are kept: the same 3 tokens have the same rows.
-void Model::readStepRows(const Ngram* tok, int first, int n) {
+void Qwen4::readStepRows(const Ngram* tok, int first, int n) {
     for (auto& L : layers) {
         if (!L.ple.on) continue;
         NgramRow rows[kStep * 16];
@@ -81,7 +81,7 @@ static void readRows(const std::vector<NgramRow>& rows, uint8_t* out) {
 
 /// Fills `to` with the inputs of T tokens of the history: their ids (and the id
 /// after them, for the draft head) and their raw n-gram rows.
-void Model::readInputs(const Inputs& to, int first, int T) {
+void Qwen4::readInputs(const Inputs& to, int first, int T) {
     const double t0 = nowSec();
     const std::vector<int>& h = seq->history;
     int* ids = (int*)to.ids.host();
@@ -106,7 +106,7 @@ void Model::readInputs(const Inputs& to, int first, int T) {
 
 /// Expands the inputs of the T tokens at `pos` to the residual streams s.x and
 /// the n-gram embeddings s.plE.
-void Model::encodeInputs(Cmd& c, const Inputs& from, int T) {
+void Qwen4::encodeInputs(Cmd& c, const Inputs& from, int T) {
     c.bind(pf.embed, {embed.w, embed.sb, from.ids, s.x}, {4});
     c.threads(pf.embed, 512, T, 256);
     c.bind(pf.rows, {from.rows, s.plE}, {});

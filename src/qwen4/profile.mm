@@ -1,11 +1,11 @@
 // Measures the GPU time of every kernel.
-#include "model/model.h"
-#include "model/internal.h"
+#include "qwen4/qwen4.h"
+#include "qwen4/internal.h"
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
 
-void Model::profile(int T, int ctx) {
+void Qwen4::profile(int T, int ctx) {
     // A real prompt, whose cache entries are then repeated to fill the context.
     check(T <= kGpuChunk, "prof takes at most 2048 tokens per pass");
     const int n = kGpuChunk;

@@ -12,6 +12,7 @@ struct Sequence {
     std::vector<int> history;        // tokens fed so far
     struct Picture { int at; ImageId id; int end() const { return at + id.tokens(); } };
     std::vector<Picture> pictures;   // where their placeholders are, in order
+    size_t vec = kVec;               // bytes per token and layer of k, and of v
     static constexpr size_t kVec = 2 * 272, kPool = 64, kRotary = 3 * sizeof(int);   // bytes per token (and layer: k, v / pool)
 
     /// Frees everything.

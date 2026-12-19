@@ -12,10 +12,11 @@
 #include <mach-o/dyld.h>
 #include <unistd.h>
 
-static const char* kLabel = "qwen-mlx.server";
+static const char* kLabel = "metalinfer.server";
+static const char* kOldLabel = "qwen-mlx.server";   // the engine's old name
 
-static std::string plistPath() { return homeDir() + "/Library/LaunchAgents/" + kLabel + ".plist"; }
-static std::string logPath() { return homeDir() + "/Library/Logs/qwen-mlx.log"; }
+static std::string plistPath(const char* label = kLabel) { return homeDir() + "/Library/LaunchAgents/" + label + ".plist"; }
+static std::string logPath() { return homeDir() + "/Library/Logs/metalinfer.log"; }
 static std::string domain() { return fmt("gui/%d", getuid()); }
 static NSString* ns(const std::string& s) { return [NSString stringWithUTF8String:s.c_str()]; }
 
@@ -39,13 +40,16 @@ static int launchctl(const std::vector<std::string>& args) {
     return t.terminationStatus;
 }
 
-static bool isRegistered() { return launchctl({"print", domain() + "/" + kLabel}) == 0; }
+static bool isRegistered(const char* label = kLabel) { return launchctl({"print", domain() + "/" + label}) == 0; }
 
 static void unregister() {
-    if (!isRegistered()) return;
-    launchctl({"bootout", domain() + "/" + kLabel});
-    for (int i = 0; i < 100 && isRegistered(); i++) usleep(100000);
-    check(!isRegistered(), "the service does not stop");
+    for (const char* label : {kLabel, kOldLabel}) {
+        if (!isRegistered(label)) continue;
+        launchctl({"bootout", domain() + "/" + label});
+        for (int i = 0; i < 100 && isRegistered(label); i++) usleep(100000);
+        check(!isRegistered(label), "the service does not stop");
+    }
+    std::filesystem::remove(plistPath(kOldLabel));
 }
 
 ServerInfo probeServer(int port) {
@@ -65,7 +69,7 @@ ServerInfo probeServer(int port) {
     try {
         const Json models = parseJson(get("/v1/models"));
         const Json& m = models["data"][0];
-        if (m["owned_by"].asStr() != "qwen-mlx") return s;
+        if (m["owned_by"].asStr() != "metalinfer") return s;
         s.model = m["id"].asStr();
         s.context = m["context_length"].asInt();
         if (const Json* in = m.find("input_modalities")) for (const Json& kind : in->arr) s.images |= kind.str == "image";
@@ -81,7 +85,7 @@ void startService(const Options& o, int port) {
     NSMutableArray* command = [NSMutableArray arrayWithArray:@[ns(executable()), @"serve", ns(std::to_string(port)), @"--model", ns(model), @"--lazy"]];
     for (auto& a : o.given) [command addObject:ns(a)];
     unregister();
-    check(!probeServer(port).running, fmt("a qwen-mlx server started by hand is already using port %d", port));
+    check(!probeServer(port).running, fmt("a metalinfer server started by hand is already using port %d", port));
     NSDictionary* plist = @{
         @"Label": ns(kLabel),
         @"ProgramArguments": command,
@@ -131,6 +135,6 @@ int runService(const Options& o) {
         else printf("not running%s\n", isRegistered() ? ", although launchd has the service; see the log" : "");
         if (isRegistered()) printf("log     %s\n", logPath().c_str());
         return s.running ? 0 : 1;
-    } else die("usage: qwen-mlx service start [port] | stop | status");
+    } else die("usage: metalinfer service start [port] | stop | status");
     return 0;
 }

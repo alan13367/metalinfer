@@ -5,7 +5,7 @@
 /// What answers on a local port.
 struct ServerInfo {
     bool images = false;     // the model can see
-    bool running = false;   // a qwen-mlx server, not something else
+    bool running = false;   // a metalinfer server, not something else
     bool loaded = false;    // its weights are in memory
     std::string model;
     int context = 0;

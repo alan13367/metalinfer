@@ -1,6 +1,6 @@
 #pragma once
 #include "image/image.h"
-#include "model/tiled.h"
+#include "qwen4/tiled.h"
 #include "model/weights.h"
 #include <string>
 #include <vector>

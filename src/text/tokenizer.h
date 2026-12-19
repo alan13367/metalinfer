@@ -4,10 +4,11 @@
 #include <unordered_map>
 #include <vector>
 
-/// Byte-level BPE tokenizer in tiktoken format.
+/// Byte-level BPE tokenizer whose merge priority is the token id.
 class Tokenizer {
 public:
-    /// Reads tiktoken.model and tokenizer_config.json.
+    /// Reads tiktoken.model and tokenizer_config.json, or else tokenizer.json. The
+    /// two formats also split text into words differently.
     void load(const std::string& dir);
 
     /// Appends the tokens of `text`. Control tokens spelled out in the text are
@@ -22,6 +23,7 @@ public:
     const std::string& bytes(int id) const;
 
 private:
+    bool cased = false;                 // words also end where lower case turns into upper case
     struct Hash {
         using is_transparent = void;
         size_t operator()(std::string_view s) const { return std::hash<std::string_view>{}(s); }
@@ -32,6 +34,8 @@ private:
     Vocabulary ranks;                   // token bytes -> id, which is also the merge priority
     Vocabulary specials;                // control token -> id
 
+    void loadTiktoken(const std::string& dir);
+    void loadHuggingFace(const std::string& dir);
     void bpe(std::string_view word, std::vector<int>& out) const;
 };
 

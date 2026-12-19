@@ -12,12 +12,13 @@ std::string homeDir() {
 }
 
 std::string settingsDir() {
-    return homeDir() + "/.config/qwen-mlx";
+    return homeDir() + "/.config/metalinfer";
 }
 
 Settings Settings::load() {
     Settings s;
-    const std::string path = settingsDir() + "/settings.json";
+    std::string path = settingsDir() + "/settings.json";
+    if (!std::filesystem::exists(path)) path = homeDir() + "/.config/qwen-mlx/settings.json";   // the engine's old name
     if (!std::filesystem::exists(path)) return s;
     const Json j = parseJson(readFile(path));
     if (j.has("model")) s.model = j["model"].asStr();

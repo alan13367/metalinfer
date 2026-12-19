@@ -10,6 +10,8 @@ struct Options {
     std::vector<std::string> args;   // whatever is not an option
     std::vector<std::string> given;  // the options as typed, without --model and --port
     GenParams gen;
+    bool setTemperature = false, setTopK = false, setTopP = false;   // given, so the model's own do not apply
+    std::string draftModel;          // directory; empty: look for one
     std::string effort = "high", host = "localhost";
     std::vector<std::string> images; // files that go with the prompt
     bool chat = false, lazy = false, ane = true;

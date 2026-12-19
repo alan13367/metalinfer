@@ -29,8 +29,8 @@ static void topk(const float* v, int n, int k) {
 
 int runBench(const Options& o) {
     // bench [passes] [T]: decode passes of T tokens over varying token ids
-    Model m;
-    loadModel(m, o, false);
+    const std::unique_ptr<Model> model = loadModel(o, false);
+    Model& m = *model;
     const int n = o.intArg(0, 100), T = o.intArg(1, 1);
     auto tok = [](int i) { return (11751 + i * 7919) % 200000; };
     for (int round = 0; round < 3; round++) {
@@ -45,23 +45,22 @@ int runBench(const Options& o) {
         }
         double dt = nowSec() - t0;
         printf("[bench] %d passes x %d tok: %.2f ms/pass (gpu %.2f ms), %.1f tok/s\n", n, T, dt / n * 1e3,
-               m.times.step / n * 1e3, n * T / dt);
+               m.times.gpu / n * 1e3, n * T / dt);
     }
     return 0;
 }
 
 int runBenchGen(const Options& o) {
     // benchgen [tokens] [depth...]: real chat generations, greedy and sampled, per draft depth
-    Tokenizer tk;
-    tk.load(o.model);
-    Model m;
-    loadModel(m, o, true);
+    const TextSide ts(o);
+    const std::unique_ptr<Model> model = loadModel(o, true);
+    Model& m = *model;
     const char* prompts[] = {
         "Write a Python function that returns the n-th Fibonacci number, then explain its complexity.",
         "Explain how a transistor works to a curious 12 year old, then give three everyday examples.",
         "Escribe un cuento corto sobre un faro abandonado y una tormenta.",
         "Summarize the causes of the First World War in five bullet points."};
-    GenParams gp;
+    GenParams gp = genParams(o);
     gp.maxNew = o.intArg(0, 300);
     std::vector<int> depths;
     for (size_t i = 1; i < o.args.size(); i++) depths.push_back(o.intArg(i, 0));
@@ -75,13 +74,13 @@ int runBenchGen(const Options& o) {
         std::string each;
         for (auto p : prompts) {
             SessionCache cache(m);
-            auto g = generate(m, cache, tk, renderPrompt(tk, {{"user", p, ""}}, "high"), gp);
+            auto g = generate(m, cache, ts.tokenizer, *ts.format, ts.format->render({{"user", p, ""}}, "high"), gp);
             tok += g.ids.size(); sec += g.decodeSec; passes += g.passes; acc += g.accepted;
             each += fmt(" %.0f", g.ids.size() / g.decodeSec);
         }
-        printf("[benchgen] draft %d %-7s %6.1f tok/s (%s ) | %.2f tok/pass, %.2f ms/pass, gpu %.2f + draft %.2f ms\n", d,
+        printf("[benchgen] draft %d %-7s %6.1f tok/s (%s ) | %.2f tok/pass, %.2f ms/pass: check %.2f (gpu %.2f), draft %.2f ms\n", d,
                greedy ? "greedy" : "sampled", tok / sec, each.c_str() + 1, 1 + (double)acc / passes, sec / passes * 1e3,
-               m.times.step / passes * 1e3, m.times.draft / passes * 1e3);
+               m.times.step / passes * 1e3, m.times.gpu / passes * 1e3, m.times.draft / passes * 1e3);
         fflush(stdout);
     }
     return 0;
@@ -89,45 +88,45 @@ int runBenchGen(const Options& o) {
 
 int runProf(const Options& o) {
     // prof [T] [ctx]
-    Model m;
-    loadModel(m, o, false);
+    const std::unique_ptr<Model> model = loadModel(o, false);
+    Model& m = *model;
     m.profile(o.intArg(0, 1), o.intArg(1, 0));
     return 0;
 }
 
 int runCheck(const Options& o) {
-    Model m;
-    loadModel(m, o, false);
+    const std::unique_ptr<Model> model = loadModel(o, false);
+    Model& m = *model;
     // Top-10 logits of the two sequences the MLX oracle was dumped for.
     int ids[5] = {760, 6511, 314, 9338, 369};
     m.prefill(ids, 5);
     printf("pre5 logits: ");
-    topk(m.logits(), m.config().vocab, 10);
+    topk(m.logits(), m.vocab(), 10);
     m.reset();
     m.prefill(ids, 1);
     printf("one logits: ");
-    topk(m.logits(), m.config().vocab, 10);
+    topk(m.logits(), m.vocab(), 10);
     return 0;
 }
 
 int runLogits(const Options& o) {
     check(o.args.size() >= 1, "usage: logits <ids> [stepwise]");
-    Model m;
-    loadModel(m, o, false);
+    const std::unique_ptr<Model> model = loadModel(o, false);
+    Model& m = *model;
     // logits <ids-csv> [stepwise]: top-10 logits after the sequence
     auto ids = parseIds(o.args[0]);
     const bool stepwise = o.args.size() > 1 && o.args[1] == "stepwise";
     if (stepwise) for (int id : ids) { m.step(&id, 1); m.commit(1); }
     else m.prefill(ids.data(), (int)ids.size());
     printf("logits top10 prev-token-count=%zu stepwise=%d: ", ids.size(), (int)stepwise);
-    topk(m.logits(), m.config().vocab, 10);
+    topk(m.logits(), m.vocab(), 10);
     return 0;
 }
 
 int runForce(const Options& o) {
     check(o.args.size() >= 2, "usage: force <ids-file> <out> [T]");
-    Model m;
-    loadModel(m, o, false);
+    const std::unique_ptr<Model> model = loadModel(o, false);
+    Model& m = *model;
     // force <ids-file> <out> [T]: line 1 prompt ids, line 2 continuation ids fed
     // T at a time; writes the top-20 logits of every step. With --image, the prompt
     // holds the placeholders.
@@ -150,9 +149,9 @@ int runForce(const Options& o) {
     }
     FILE* f = fopen(o.args[1].c_str(), "w");
     check(f != nullptr, "cannot write " + o.args[1]);
-    std::vector<int> idx(m.config().vocab);
+    std::vector<int> idx(m.vocab());
     auto dump = [&](const float* lg) {
-        for (int i = 0; i < m.config().vocab; i++) idx[i] = i;
+        for (int i = 0; i < m.vocab(); i++) idx[i] = i;
         std::partial_sort(idx.begin(), idx.begin() + 20, idx.end(), [&](int a, int b) { return lg[a] > lg[b]; });
         for (int i = 0; i < 20; i++) fprintf(f, "%d:%.5f%c", idx[i], lg[idx[i]], i == 19 ? '\n' : ' ');
     };

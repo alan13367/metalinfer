@@ -1,5 +1,5 @@
-#include "model/vision.h"
-#include "model/internal.h"
+#include "qwen4/vision.h"
+#include "qwen4/internal.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>

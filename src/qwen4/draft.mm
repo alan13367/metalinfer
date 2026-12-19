@@ -3,12 +3,12 @@
 // It sees the sequence as pairs (final hidden streams at p, token at p + 1).
 // Passes file their hidden streams in a ring; the head catches up with all
 // pairs since mtpPos when it is needed.
-#include "model/model.h"
-#include "model/internal.h"
+#include "qwen4/qwen4.h"
+#include "qwen4/internal.h"
 #include <algorithm>
 
 /// Files the hidden streams of the T tokens at `at`.
-void Model::encodeHidden(Cmd& c, MBuf x, Arg at, int T) {
+void Qwen4::encodeHidden(Cmd& c, MBuf x, Arg at, int T) {
     c.bind(pHidden, {x, hidden}, {at, kHidden});
     c.threads(pHidden, 2048, T, 256);
 }
@@ -16,7 +16,7 @@ void Model::encodeHidden(Cmd& c, MBuf x, Arg at, int T) {
 /// Runs the head on T pairs whose hidden streams sit at position `at` onwards.
 /// `next`: ids of the following tokens. Leaves its own streams in s.x, and with
 /// `logits` those of the last pair in s.mLog.
-void Model::encodeMtp(Cmd& c, MBuf streams, MBuf next, int T, int at, bool logits) {
+void Qwen4::encodeMtp(Cmd& c, MBuf streams, MBuf next, int T, int at, bool logits) {
     const int li = cfg.nLayers;
     const bool chunk = T > kStep;
     c.bind(pf.embed, {embed.w, embed.sb, next, s.mE}, {1});
@@ -48,7 +48,7 @@ void Model::encodeMtp(Cmd& c, MBuf streams, MBuf next, int T, int at, bool logit
 
 /// Feeds the head all pairs up to the current position; `next` follows them.
 /// Returns how many pairs the last call to encodeMtp() covered.
-int Model::encodeCatchUp(Cmd& c, int next, bool logits) {
+int Qwen4::encodeCatchUp(Cmd& c, int next, bool logits) {
     int* ids = (int*)s.mIds.host();
     const int first = mtpPos;
     for (int p = first; p < pos; p++) ids[p - first] = p + 1 < pos ? seq->history[p + 1] : next;
@@ -64,7 +64,7 @@ int Model::encodeCatchUp(Cmd& c, int next, bool logits) {
     return n;
 }
 
-int Model::draft(int next, int* out, int k) {
+int Qwen4::draft(int next, int* out, int k, const Dice&, int) {
     if (!speculate || mtpPos >= pos || k < 1) return 0;
     const double t0 = nowSec();
     check(next >= 0 && next < embed.M, "token id out of range");
@@ -103,7 +103,7 @@ int Model::draft(int next, int* out, int k) {
     return k;
 }
 
-void Model::flushMtp(int next) {
+void Qwen4::flushMtp(int next) {
     if (!speculate || mtpPos >= pos) return;
     Cmd c;
     c.begin();

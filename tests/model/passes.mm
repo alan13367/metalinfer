@@ -2,21 +2,20 @@
 // taking tokens back, with and without sparse attention.
 //
 //   build/tests/passes <model-dir>
-#include "engine/session_cache.h"
+#include "cli/session.h"
 #include "expect.h"
 #include <algorithm>
 #include <cmath>
 #include <random>
 
-extern unsigned char kernels_metal[];
-extern unsigned int kernels_metal_len;
-
 int main(int argc, char** argv) {
     if (argc < 2) { fprintf(stderr, "usage: passes <model-dir>\n"); return 2; }
-    Metal::get().init((const char*)kernels_metal, kernels_metal_len);
-    Model m;
-    m.load(argv[1], {.maxContext = 16384});
-    const int V = m.config().vocab, N = 48;
+    Options o;
+    o.model = argv[1];
+    o.context = 16384;
+    const std::unique_ptr<Model> model = loadModel(o, true);
+    Model& m = *model;
+    const int V = m.vocab(), N = 48;
     std::mt19937 rng(5);
     auto random = [&](int a, int b) { return std::uniform_int_distribution<int>(a, b)(rng); };
     MBuf start = Metal::get().allocNow(m.snapBytes());

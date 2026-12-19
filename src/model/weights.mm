@@ -139,6 +139,98 @@ QMat WeightStore::load(const std::string& name, int K, int bits, int G) {
     return q;
 }
 
+/// Rearranges 8 rows of `groups` groups for dense.metal.
+static void packDense(const uint8_t* src, size_t rowBytes, int groups, int bits, uint8_t* w, uint8_t* e) {
+    for (int r = 0; r < 8; r++) {
+        const uint8_t* s = src + r * rowBytes;
+        for (int g = 0; g < groups; g++, s += 8 * bits) {
+            // Columns 8k + y and the next one, k = 0..7, belong to this lane.
+            auto laneOf = [&](int y) { return (r >> 2) << 4 | (y >> 2) << 3 | (r & 3) << 1 | ((y >> 1) & 1); };
+            uint8_t* out = w + (size_t)g * 256;
+            if (bits == 4) {
+                const uint8x8x4_t v = vld4_u8(s);
+                for (int y = 0; y < 8; y += 2) vst1_u8(out + laneOf(y) * 8, veor_u8(v.val[y / 2], vdup_n_u8(0x88)));
+                continue;
+            }
+            uint8_t z[64];
+            for (int i = 0; i < 64; i += 8) {
+                uint64_t v = 0;
+                memcpy(&v, s + i / 8 * bits, bits);
+                for (int j = 0; j < 8; j++) z[i + j] = (uint8_t)((v >> (j * bits)) & ((1u << bits) - 1)) ^ (1u << (bits - 1));
+            }
+            for (int y = 0; y < 8; y += 2) {
+                const int lane = laneOf(y), low = bits - 4;
+                uint32_t rest = 0;
+                for (int k = 0; k < 8; k++) {
+                    const int a = z[k * 8 + y], b = z[k * 8 + y + 1], at = k / 4 * 2 * low + k % 4 * (bits == 5 ? 4 : 8);
+                    out[lane * 8 + k] = (uint8_t)(a >> low | (b >> low) << 4);
+                    rest |= (uint32_t)((a & ((1 << low) - 1)) | (b & ((1 << low) - 1)) << low) << at;
+                }
+                memcpy(e + (size_t)(g * 32 + lane) * low * 2, &rest, low * 2);
+            }
+        }
+    }
+}
+
+static void readAll(int fd, uint8_t* p, size_t n, size_t off);
+
+Dense WeightStore::dense(const std::string& name, int K) {
+    const std::string base = name.substr(0, name.size() - 7);
+    const TensorRef &w = ref(name), &s = ref(base + ".scales"), &b = ref(base + ".biases");
+    const int M = w.shape[0], bits = (int)llround(32.0 * w.shape.back() / K), NG = K / 64;
+    check(w.shape.size() == 2 && bits >= 4 && bits <= 6 && (long)w.shape[1] * 32 == (long)K * bits && s.shape[1] == NG && M % 8 == 0,
+          "unexpected quantisation of " + name);
+    check(s.dtype == "BF16" && b.dtype == "BF16", "scales dtype " + name);
+    Dense d;
+    d.M = M; d.K = K; d.bits = bits;
+    d.w = alloc((size_t)M * K / 2);
+    d.e = bits == 4 ? d.w : alloc((size_t)M * K / 8 * (bits - 4));
+    d.sb = alloc((size_t)M * NG * 4);
+    const size_t rowBytes = (size_t)K * bits / 8;
+    const int per = std::max<int>(8, (int)((4u << 20) / rowBytes / 8 * 8));
+    const int fw = shards[w.shard].fd, fs = shards[s.shard].fd, fb = shards[b.shard].fd;
+    for (int r0 = 0; r0 < M; r0 += per) {
+        const int n = std::min(per, M - r0);
+        tasks.push_back([=, start = w.start, ss = s.start, bs = b.start] {
+            thread_local std::vector<uint8_t> raw, scale, bias;
+            raw.resize(n * rowBytes + 8);
+            scale.resize((size_t)n * NG * 2);
+            bias.resize(scale.size());
+            readAll(fw, raw.data(), n * rowBytes, start + r0 * rowBytes);
+            readAll(fs, scale.data(), scale.size(), ss + (size_t)r0 * NG * 2);
+            readAll(fb, bias.data(), bias.size(), bs + (size_t)r0 * NG * 2);
+            const uint16_t *sc = (const uint16_t*)scale.data(), *bi = (const uint16_t*)bias.data();
+            uint32_t* out = (uint32_t*)d.sb.host() + (size_t)r0 * NG;
+            for (int r = 0; r < n; r += 8) {
+                const size_t first = (size_t)(r0 + r) * K;
+                packDense(raw.data() + r * rowBytes, rowBytes, NG, bits, (uint8_t*)d.w.host() + first / 2,
+                          (uint8_t*)d.e.host() + first / 8 * (bits - 4));
+                for (int i = 0; i < 8; i++) for (int g = 0; g < NG; g++) {
+                    const size_t at = (size_t)(r + i) * NG + g;
+                    out[(size_t)r * NG + g * 8 + i] = (uint32_t)bi[at] << 16 | sc[at];
+                }
+            }
+        });
+    }
+    return d;
+}
+
+QMat WeightStore::packed(const std::string& name, int K) {
+    const std::string base = name.substr(0, name.size() - 7);
+    const TensorRef &w = ref(name), &s = ref(base + ".scales"), &b = ref(base + ".biases");
+    QMat q;
+    q.M = w.shape[0];
+    q.K = K;
+    q.bits = (int)llround(32.0 * w.shape.back() / K);
+    q.G = K / s.shape.back();
+    check(s.dtype == "BF16" && b.dtype == "BF16" && s.shard == b.shard, "scales of " + name);
+    q.w = loadRaw(name, 8);
+    const size_t bytes = (size_t)s.shape.back() * 2;
+    q.sb = alloc((size_t)q.M * bytes * 2);
+    jobs.push_back({shards[s.shard].fd, s.start, b.start, (size_t)q.M, 1, bytes, (uint8_t*)q.sb.host(), bytes * 2, 0});
+    return q;
+}
+
 MBuf WeightStore::loadRaw(const std::string& name, size_t spare) {
     const TensorRef& r = ref(name);
     MBuf b = alloc(r.end - r.start + spare);
@@ -185,7 +277,8 @@ void WeightStore::run(int nThreads) {
         ts.emplace_back([&] {
             std::vector<uint8_t> a, b;
             try {
-                for (size_t i; (i = next++) < parts.size();) {
+                for (size_t i; (i = next++) < parts.size() + tasks.size();) {
+                    if (i >= parts.size()) { tasks[i - parts.size()](); continue; }
                     const Job& j = parts[i];
                     if (j.rows == 1 && j.segs == 1 && !j.off2) { readAll(j.fd, j.dst, j.piece, j.off); continue; }
                     size_t rb = j.piece * j.segs;
@@ -204,5 +297,6 @@ void WeightStore::run(int nThreads) {
             } catch (...) { failed = true; }
         });
     for (auto& t : ts) t.join();
+    tasks.clear();
     check(!failed, "weight load failed");
 }

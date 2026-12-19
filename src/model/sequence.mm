@@ -13,9 +13,9 @@ void Sequence::copyPrefix(const Sequence& from, int n) {
     check(n <= from.cap && n <= cap, "copyPrefix");
     for (size_t i = 0; i < from.k.size(); i++) {
         if (!from.k[i].valid()) continue;
-        memcpy(k[i].host(), from.k[i].host(), n * kVec);
-        memcpy(v[i].host(), from.v[i].host(), n * kVec);
-        memcpy(pool[i].host(), from.pool[i].host(), n / 4 * 4 * kPool);
+        memcpy(k[i].host(), from.k[i].host(), n * vec);
+        memcpy(v[i].host(), from.v[i].host(), n * vec);
+        if (i < from.pool.size() && from.pool[i].valid()) memcpy(pool[i].host(), from.pool[i].host(), n / 4 * 4 * kPool);
     }
     history.assign(from.history.begin(), from.history.begin() + n);
     pictures = from.pictures;
@@ -35,6 +35,7 @@ void Sequence::append(const int* ids, int n, const std::vector<ImageSpan>& image
 }
 
 void Sequence::place(int first, int last) {
+    if (!rotary.valid()) return;   // this model counts positions by itself
     int* out = (int*)rotary.host();
     int shift = 0;   // of the text after the pictures so far, against its place in the cache
     size_t next = 0;

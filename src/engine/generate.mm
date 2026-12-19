@@ -2,9 +2,8 @@
 #include "engine/drafter.h"
 #include <algorithm>
 #include <climits>
-#include <random>
 
-GenResult generate(Model& m, SessionCache& cache, const Tokenizer& tk, const Prompt& prompt, const GenParams& gp, const GenHooks& on) {
+GenResult generate(Model& m, SessionCache& cache, const Tokenizer& tk, const ChatFormat& format, const Prompt& prompt, const GenParams& gp, const GenHooks& on) {
     GenResult res;
     res.prompt = (int)prompt.ids.size();
     if (prompt.ids.empty()) return res;
@@ -16,11 +15,10 @@ GenResult generate(Model& m, SessionCache& cache, const Tokenizer& tk, const Pro
     if (!st.ok) { res.stopped = true; return res; }
     t0 = nowSec();
     StreamDecoder dec(tk);
-    std::mt19937_64 rng(gp.seed);
-    const int V = m.config().vocab, eos1 = tk.specialId("<|im_end|>"), eos2 = tk.specialId("<|endoftext|>");
-    auto ends = [&](int tok) { return tok == eos1 || tok == eos2; };
+    const Dice dice{gp.sampling, gp.seed};
+    const int V = m.vocab();
     const int maxNew = gp.maxNew > 0 ? gp.maxNew : INT_MAX;
-    Drafter drafter(m, prompt.ids, gp.draft);
+    Drafter drafter(m, prompt.ids, gp.draft, dice);
     auto emit = [&](int tok) {
         res.ids.push_back(tok);
         drafter.emitted(tok);
@@ -30,9 +28,9 @@ GenResult generate(Model& m, SessionCache& cache, const Tokenizer& tk, const Pro
     };
     // Every emitted token is sampled from the model's own logits; drafts only
     // decide how many positions one pass can confirm, never what is emitted.
-    int next = sampleToken(m.logits(), V, gp.sampling, rng);
+    int next = sampleToken(m.logits(), V, dice, 0);
     while ((int)res.ids.size() < maxNew) @autoreleasepool {
-        if (ends(next)) { res.eos = true; break; }
+        if (format.ends(next)) { res.eos = true; break; }
         emit(next);
         const int room = std::min(maxNew - (int)res.ids.size(), m.maxContext() - m.position());
         if (room < 1 || res.stopped) break;
@@ -40,10 +38,10 @@ GenResult generate(Model& m, SessionCache& cache, const Tokenizer& tk, const Pro
         const int k = drafter.propose(ids + 1, std::min(Model::kStep, room) - 1);
         m.step(ids, 1 + k);
         int n = 1;
-        next = sampleToken(m.logits(0), V, gp.sampling, rng);
-        while (n <= k && next == ids[n] && !ends(next) && !res.stopped) {   // a draft can be the end of the reply, too
+        next = sampleToken(m.logits(0), V, dice, (int)res.ids.size());
+        while (n <= k && next == ids[n] && !format.ends(next) && !res.stopped) {   // a draft can be the end of the reply, too
             emit(next);
-            next = sampleToken(m.logits(n++), V, gp.sampling, rng);
+            next = sampleToken(m.logits(n++), V, dice, (int)res.ids.size());
         }
         m.commit(n);
         drafter.result(n - 1);

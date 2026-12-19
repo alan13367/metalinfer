@@ -7,16 +7,17 @@ PREFIX ?= $(HOME)/.local
 
 # Compiled as one unit, in this order: common.metal has what the others share.
 KERNELS := $(addprefix kernels/,common.metal matvec.metal matmul.metal hyper_connection.metal \
-             linear_attention.metal attention.metal moe.metal ple.metal mtp.metal ane.metal vision.metal)
+             linear_attention.metal attention.metal moe.metal ple.metal mtp.metal ane.metal vision.metal \
+             dense.metal glimmer.metal)
 
 SRCS := $(wildcard src/*/*.cpp src/*/*.mm)
 OBJS := $(patsubst src/%,$(BUILD)/%.o,$(SRCS)) $(BUILD)/kernels.o
 UNIT_TESTS := $(patsubst tests/unit/%.cpp,$(BUILD)/tests/%,$(wildcard tests/unit/*.cpp))
 MODEL_TESTS := $(patsubst tests/model/%.mm,$(BUILD)/tests/%,$(wildcard tests/model/*.mm))
 
-all: qwen-mlx
+all: metalinfer
 
-qwen-mlx: $(OBJS) $(BUILD)/main.cpp.o
+metalinfer: $(OBJS) $(BUILD)/main.cpp.o
 	$(CXX) $^ -o $@ $(LDLIBS)
 
 $(BUILD)/%.cpp.o: src/%.cpp
@@ -56,19 +57,19 @@ $(BUILD)/tests/%: tests/model/%.mm $(OBJS)
 
 # The binary needs nothing else: the kernels are inside. It is replaced, not
 # overwritten, because a running one may be in use by the service.
-install: qwen-mlx
+install: metalinfer
 	@mkdir -p "$(PREFIX)/bin"
-	@cp -f qwen-mlx "$(PREFIX)/bin/.qwen-mlx.new" && mv -f "$(PREFIX)/bin/.qwen-mlx.new" "$(PREFIX)/bin/qwen-mlx"
-	@echo "installed $(PREFIX)/bin/qwen-mlx"
+	@cp -f metalinfer "$(PREFIX)/bin/.metalinfer.new" && mv -f "$(PREFIX)/bin/.metalinfer.new" "$(PREFIX)/bin/metalinfer"
+	@echo "installed $(PREFIX)/bin/metalinfer"
 	@case ":$$PATH:" in *":$(PREFIX)/bin:"*) ;; *) echo "add $(PREFIX)/bin to your PATH to run it by name";; esac
-	@"$(PREFIX)/bin/qwen-mlx" models || true
+	@"$(PREFIX)/bin/metalinfer" models || true
 
 uninstall:
-	-@"$(PREFIX)/bin/qwen-mlx" service stop
-	rm -f "$(PREFIX)/bin/qwen-mlx"
+	-@"$(PREFIX)/bin/metalinfer" service stop
+	rm -f "$(PREFIX)/bin/metalinfer"
 
 clean:
-	rm -rf $(BUILD) qwen-mlx
+	rm -rf $(BUILD) metalinfer
 
 -include $(shell find $(BUILD) -name '*.d' 2>/dev/null)
 

@@ -1,4 +1,5 @@
 #include "text/unicode.h"
+#include "text/unicode_case.h"
 #include "text/unicode_ranges.h"
 
 /// Category bits (1 letter, 2 mark, 4 number) from the tables in unicode_ranges.h.
@@ -14,6 +15,21 @@ static uint8_t uniMask(uint32_t cp) {
 }
 
 bool uniIsLetterOrMark(uint32_t cp) { uint8_t m = uniMask(cp); return (m & 3) != 0; }
+
+static int uniCase(uint32_t cp) {
+    int lo = 0, hi = (int)(sizeof(kUniCase) / sizeof(kUniCase[0])) - 1;
+    while (lo <= hi) {
+        const int mid = (lo + hi) / 2;
+        if (cp < kUniCase[mid][0]) hi = mid - 1;
+        else if (cp > kUniCase[mid][1]) lo = mid + 1;
+        else return (int)kUniCase[mid][2];
+    }
+    return 0;
+}
+
+bool uniIsMark(uint32_t cp) { return (uniMask(cp) & 2) != 0; }
+bool uniIsLower(uint32_t cp) { return uniCase(cp) == 1; }
+bool uniIsUpper(uint32_t cp) { return uniCase(cp) == 2; }
 
 bool uniIsNumber(uint32_t cp) { return (uniMask(cp) & 4) != 0; }
 

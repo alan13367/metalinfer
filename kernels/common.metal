@@ -2,9 +2,10 @@
 using namespace metal;
 
 // ============================================================================
-// Qwen4-35B-A3B kernels.
+// What the kernels share, and the layout of the matrices of Qwen4-35B-A3B. Those
+// of Muse Glimmer are in dense.metal.
 //
-// Layout rules (the loader re-tiles the checkpoint to match, see src/model/load.mm):
+// Layout rules (the loader re-tiles the checkpoint to match, see src/model/weights.mm):
 //  * A simdgroup always walks its weights as one contiguous byte range, row by
 //    row. On M4 Max that streams ~385 GB/s; the usual "all rows per column
 //    chunk" order tops out near 218 GB/s.

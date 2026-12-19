@@ -8,8 +8,8 @@
 #include <thread>
 #include <unistd.h>
 
-Server::Server(Model& m, const Tokenizer& t, std::string name, const GenParams& d, double idle, Console& con)
-    : model(m), tokenizer(t), modelName(std::move(name)), defaults(d), idleSec(idle), console(con), cache(m) {}
+Server::Server(Model& m, const Tokenizer& t, const ChatFormat& f, std::string name, const GenParams& d, double idle, Console& con)
+    : model(m), tokenizer(t), format(f), modelName(std::move(name)), defaults(d), idleSec(idle), console(con), cache(m) {}
 
 void Server::run(const std::string& host, int port) {
     lastUse = nowSec();
@@ -43,7 +43,7 @@ void Server::handle(HttpConnection& c) {
     else if (route == "GET /health") c.respond(200, fmt("{\"status\":\"ok\",\"loaded\":%s}", model.awake() ? "true" : "false"));
     else if (route == "GET /models")
         c.respond(200, "{\"object\":\"list\",\"data\":[{\"id\":" + jsonStr(modelName) +
-                           fmt(",\"object\":\"model\",\"created\":0,\"owned_by\":\"qwen-mlx\",\"context_length\":%d,\"max_model_len\":%d,\"input_modalities\":[\"text\"%s]}]}",
+                           fmt(",\"object\":\"model\",\"created\":0,\"owned_by\":\"metalinfer\",\"context_length\":%d,\"max_model_len\":%d,\"input_modalities\":[\"text\"%s]}]}",
                                model.maxContext(), model.maxContext(), model.sees() ? ",\"image\"" : ""));
     else c.respond(404, errorJson(404, "not found: " + r.method + " " + r.path));
 }
@@ -53,7 +53,7 @@ void Server::chat(HttpConnection& c, const std::string& body) {
     Prompt prompt;
     try {
         request = ChatRequest::parse(body, defaults);
-        prompt = renderPrompt(tokenizer, request.messages, request.effort, &request.tools);
+        prompt = format.render(request.messages, request.effort, &request.tools);
         check(prompt.images.empty() || model.sees(), "this model cannot see images");
     } catch (const std::exception& e) {
         console.rejected(e.what());
@@ -76,20 +76,20 @@ void Server::chat(HttpConnection& c, const std::string& body) {
         console.writing();
         reply->content(text);
     };
-    ReplyParser parser(ReplyTokens(tokenizer), request.effort != "off", &request.tools);
-    parser.onReasoning = [&](const std::string& text) { reply->reasoning(text); };
-    parser.onContent = [&](const std::string& text) { content(stop.push(text)); };
-    parser.onCall = [&](int index, const std::string& id, const std::string& name) {
+    const std::unique_ptr<ReplyParser> parser = format.parser(request.effort, &request.tools);
+    parser->onReasoning = [&](const std::string& text) { reply->reasoning(text); };
+    parser->onContent = [&](const std::string& text) { content(stop.push(text)); };
+    parser->onCall = [&](int index, const std::string& id, const std::string& name) {
         console.calling(name);
         reply->call(index, id, name);
     };
-    parser.onArgs = [&](int index, const std::string& json) { if (json.size()) reply->arguments(index, json); };
+    parser->onArgs = [&](int index, const std::string& json) { if (json.size()) reply->arguments(index, json); };
     GenHooks on;
     double checked = nowSec();
     on.token = [&](int token, const std::string& text) {
-        usage.reasoning += parser.thinking();
-        parser.feed(token, text);
-        if (token >= 0) console.token(parser.thinking());
+        usage.reasoning += parser->thinking();
+        parser->feed(token, text);
+        if (token >= 0) console.token(parser->thinking());
         if (nowSec() - checked > 1) {
             checked = nowSec();
             reply->alive();
@@ -117,11 +117,11 @@ void Server::chat(HttpConnection& c, const std::string& body) {
             console.note(fmt("weights loaded in %.1fs", nowSec() - t0));
         }
         console.reading((int)prompt.ids.size());
-        g = generate(model, cache, tokenizer, prompt, request.params, on);
+        g = generate(model, cache, tokenizer, format, prompt, request.params, on);
         if (!reply->gone()) {
-            parser.end();
+            parser->end();
             content(stop.finish());
-            reason = stop.hit() ? "stop" : !g.eos ? "length" : parser.calls() ? "tool_calls" : "stop";
+            reason = stop.hit() ? "stop" : !g.eos ? "length" : parser->calls() ? "tool_calls" : "stop";
         }
     } catch (const std::exception& e) {
         error = e.what();

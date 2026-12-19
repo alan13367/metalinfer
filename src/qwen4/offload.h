@@ -1,6 +1,6 @@
 #pragma once
 #include "gpu/ane.h"
-#include "model/layers.h"
+#include "qwen4/layers.h"
 #include <memory>
 
 /// Most of the dense matrices of every layer on the Neural Engine, as two

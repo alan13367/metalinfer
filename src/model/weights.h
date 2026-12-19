@@ -1,6 +1,7 @@
 #pragma once
 #include "base/file.h"
 #include "gpu/metal.h"
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -20,6 +21,13 @@ struct TensorRef {
 struct QMat {
     MBuf w, sb;
     int M = 0, K = 0, bits = 0, G = 0;
+};
+
+/// The same for the kernels in kernels/dense.metal, which describes the layout.
+/// Groups of 64 and 4 to 6 bits, whose part above 4 is in e.
+struct Dense {
+    MBuf w, e, sb;
+    int M = 0, K = 0, bits = 0;
 };
 
 /// Reads the safetensors shards. Model weights are copied into aligned Metal
@@ -51,6 +59,10 @@ public:
     int addRows(QMat& q, const std::string& name, int first = 0, int step = 1, int srcFirst = 0, int srcRows = -1);
     /// One tensor, same row order.
     QMat load(const std::string& name, int K, int bits, int G);
+    /// A matrix for the kernels in dense.metal. Its width tells the bits.
+    Dense dense(const std::string& name, int K);
+    /// A matrix whose rows stay packed as they are, as embeddings do.
+    QMat packed(const std::string& name, int K);
     /// Raw copy of a tensor, with `spare` bytes of zeros after it.
     MBuf loadRaw(const std::string& name, size_t spare = 0);
     /// Executes the queued copies from several threads. After this the mapping
@@ -78,6 +90,7 @@ private:
     std::vector<Shard> shards;
     std::unordered_map<std::string, TensorRef> index;
     std::vector<Job> jobs;
+    std::vector<std::function<void()>> tasks;   // other work for run()
     id<MTLBuffer> arena = nil;   // small tensors share buffers
     size_t arenaUsed = 0;
     std::vector<id<MTLBuffer>> buffers;   // all of them, arenas included

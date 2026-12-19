@@ -66,7 +66,7 @@ def compare(name, a, b):
 
 
 exact = tower(mx.float32, ours)
-error = compare("qwen-mlx against fp32", np.fromfile(out + ".f32", np.float32).reshape(-1, 2048), exact)
+error = compare("metalinfer against fp32", np.fromfile(out + ".f32", np.float32).reshape(-1, 2048), exact)
 compare("MLX bf16 against fp32", tower(mx.bfloat16, ours), exact)
 compare("their pixels against ours, fp32", tower(mx.float32, theirs["pixel_values"]), exact)
 sys.exit(int(error > 0.01))

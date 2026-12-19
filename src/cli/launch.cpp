@@ -29,14 +29,14 @@ static std::string writeConfig(const std::string& name, const std::string& text)
 }
 
 static Args opencode(const std::string& url, const ServerInfo& server) {
-    const std::string id = jsonStr("qwen-mlx/" + server.model), name = jsonStr(server.model);
+    const std::string id = jsonStr("metalinfer/" + server.model), name = jsonStr(server.model);
     // Without a list it offers the first three. It takes `low` for the titles.
     std::string efforts;
     for (const char* e : {"low", "medium", "high", "xhigh"})
         efforts += fmt("%s\"%s\":{\"reasoningEffort\":\"%s\"}", efforts.empty() ? "" : ",", e, e);
     const std::string config =
-        "{\"model\":" + id + ",\"small_model\":" + id + ",\"provider\":{\"qwen-mlx\":{"
-        "\"npm\":\"@ai-sdk/openai-compatible\",\"name\":\"qwen-mlx\",\"options\":{\"baseURL\":" + jsonStr(url) + ",\"apiKey\":\"none\"},"
+        "{\"model\":" + id + ",\"small_model\":" + id + ",\"provider\":{\"metalinfer\":{"
+        "\"npm\":\"@ai-sdk/openai-compatible\",\"name\":\"metalinfer\",\"options\":{\"baseURL\":" + jsonStr(url) + ",\"apiKey\":\"none\"},"
         "\"models\":{" + name + ":{\"name\":" + name + ",\"reasoning\":true,\"variants\":{" + efforts + "},\"tool_call\":true," +
         (server.images ? "\"attachment\":true,\"modalities\":{\"input\":[\"text\",\"image\"],\"output\":[\"text\"]}," : "") +
         fmt("\"limit\":{\"context\":%d,\"output\":%d}}}}}}", server.context, kMaxOutput);
@@ -61,10 +61,10 @@ static Args pi(const std::string& url, const ServerInfo& server) {
     // It only offers `xhigh` if the map has it, and without `off` it would say
     // nothing about the effort, which the server takes for `high`.
     const std::string path = writeConfig("pi-provider.ts",
-        "// Written by `qwen-mlx launch pi`.\n"
+        "// Written by `metalinfer launch pi`.\n"
         "export default function (pi) {\n"
-        "  pi.registerProvider(\"qwen-mlx\", {\n"
-        "    name: \"qwen-mlx\", baseUrl: " + jsonStr(url) + ", apiKey: \"none\", api: \"openai-completions\",\n"
+        "  pi.registerProvider(\"metalinfer\", {\n"
+        "    name: \"metalinfer\", baseUrl: " + jsonStr(url) + ", apiKey: \"none\", api: \"openai-completions\",\n"
         "    models: [{\n"
         "      type: \"chat\", id: " + name + ", name: " + name + ", reasoning: true, input: [\"text\"" + (server.images ? ", \"image\"" : "") + "],\n"
         "      thinkingLevelMap: { off: \"off\", xhigh: \"xhigh\" },\n"
@@ -73,19 +73,19 @@ static Args pi(const std::string& url, const ServerInfo& server) {
         "    }],\n"
         "  });\n"
         "}\n");
-    return {"pi", "--extension", path, "--model", "qwen-mlx/" + server.model};
+    return {"pi", "--extension", path, "--model", "metalinfer/" + server.model};
 }
 
 int runLaunch(const Options& o) {
     const std::string agent = o.args.empty() ? "" : o.args[0];
     auto setup = agent == "opencode" ? opencode : agent == "qwen" ? qwenCode : agent == "pi" ? pi : nullptr;
-    check(setup != nullptr, "usage: qwen-mlx launch opencode|qwen|pi [arguments for it]");
+    check(setup != nullptr, "usage: metalinfer launch opencode|qwen|pi [arguments for it]");
 
-    check(o.model.empty() && o.given.empty(), "launch uses the server as it runs and only takes --port; give other options to `qwen-mlx serve`");
+    check(o.model.empty() && o.given.empty(), "launch uses the server as it runs and only takes --port; give other options to `metalinfer serve`");
 
     const int port = o.port ? o.port : Settings::load().port;
     const ServerInfo server = probeServer(port);
-    check(server.running, fmt("no qwen-mlx server is running on port %d; start one with `qwen-mlx serve`, or give its port with --port", port));
+    check(server.running, fmt("no metalinfer server is running on port %d; start one with `metalinfer serve`, or give its port with --port", port));
     Args args = setup(fmt("http://localhost:%d/v1", port), server);
     args.insert(args.end(), o.args.begin() + 1, o.args.end());
     std::vector<char*> argv;

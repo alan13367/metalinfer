@@ -5,6 +5,10 @@
 #include <utility>
 
 bool uniIsLetterOrMark(uint32_t cp);
+bool uniIsMark(uint32_t cp);
+/// Letters that are lower case, and that are upper or title case. Many have neither.
+bool uniIsLower(uint32_t cp);
+bool uniIsUpper(uint32_t cp);
 bool uniIsNumber(uint32_t cp);
 bool uniIsWS(uint32_t cp);
 

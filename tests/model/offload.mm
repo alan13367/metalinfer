@@ -5,6 +5,7 @@
 #include "engine/session_cache.h"
 #include "expect.h"
 #include "picture.h"
+#include "qwen4/qwen4.h"
 #include <algorithm>
 #include <cmath>
 #include <random>
@@ -90,12 +91,12 @@ int main(int argc, char** argv) {
 
     std::vector<std::vector<float>> truth;
     for (bool ane : {false, true}) {
-        Model m;
+        Qwen4 m;
         const double t0 = nowSec();
         m.load(argv[1], {.maxContext = 16384, .ane = ane});
         while (ane && !m.shared() && nowSec() - t0 < 180) { usleep(100000); m.keepResident(); }
         EXPECT_EQ(m.shared(), ane);
-        const int V = m.config().vocab;
+        const int V = m.vocab();
         size_t at = 0;
         // KL divergence from the GPU's distribution, which weighs a token by how likely it is.
         auto compare = [&](double& sum, int& same) {

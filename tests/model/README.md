@@ -9,8 +9,15 @@ build/tests/passes ~/Models/mlx-community/Qwen4-35B-A3B-oQ4e-mtp       # passes 
 build/tests/offload ~/Models/mlx-community/Qwen4-35B-A3B-oQ4e-mtp      # prefill with the Neural Engine against the GPU alone
 build/tests/vision ~/Models/mlx-community/Qwen4-35B-A3B-oQ4e-mtp picture.png out   # the vision tower alone
 
-./qwen-mlx serve 8080 &
+./metalinfer serve 8080 &
 python3 tests/model/server_test.py 8080                                # the API, end to end
+```
+
+`sessions` and `passes` also take the directory of Muse Glimmer. Its logits are compared with MLX at fp32 in a Python that has mlx-vlm:
+
+```sh
+./metalinfer force ids.txt out.txt 8 --model glimmer
+python3 tests/model/glimmer_reference.py ~/Models/mlx-community/Muse-Glimmer-1.5-30B-oQ4e ids.txt out.txt
 ```
 
 `build/tests/vision` also writes the pixels and embeddings of the picture. `vision_reference.py` compares them with MLX, in a Python that has mlx-vlm and transformers:
@@ -22,5 +29,5 @@ python3 tests/model/vision_reference.py ~/Models/mlx-community/Qwen4-35B-A3B-oQ4
 After changing a kernel, compare the logits with a build from before the change. The files are identical unless the arithmetic changed:
 
 ```sh
-./qwen-mlx force ids.txt before.txt    # ids.txt: prompt token ids, then a line of ids to continue with, comma-separated
+./metalinfer force ids.txt before.txt    # ids.txt: prompt token ids, then a line of ids to continue with, comma-separated
 ```

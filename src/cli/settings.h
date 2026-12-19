@@ -1,7 +1,7 @@
 #pragma once
 #include <string>
 
-/// What the user chose once, kept in ~/.config/qwen-mlx/settings.json.
+/// What the user chose once, kept in ~/.config/metalinfer/settings.json.
 struct Settings {
     std::string model;   // directory of the default model; empty: none chosen
     int port = 8080;
@@ -10,6 +10,6 @@ struct Settings {
     void save() const;
 };
 
-/// ~/.config/qwen-mlx; it may not exist yet.
+/// ~/.config/metalinfer; it may not exist yet.
 std::string settingsDir();
 std::string homeDir();

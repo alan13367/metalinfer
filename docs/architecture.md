@@ -1,5 +1,7 @@
 # Architecture
 
+Limits, measurements and rejected ideas are in [performance.md](performance.md).
+
 ## Layers
 
 Each layer only depends on the ones below it.
@@ -9,8 +11,9 @@ main.cpp             picks the command
 cli/                 options, terminal chat, serve, background service, agent launcher, developer tools
 server/              HTTP, the OpenAI protocol, request queue
 engine/              conversation cache, sampling, speculative decoding loop
-model/               the network: weights, state, passes
-text/       gpu/     tokenizer, prompt format, reply parser  |  Metal and Neural Engine wrappers
+qwen4/    glimmer/   the networks: weights, state, passes; one folder per family of models
+model/               what they have in common: the interface, the KV cache, the weight files
+text/       gpu/     tokenizer, prompt formats, reply parsers  |  Metal and Neural Engine wrappers
 image/               reads image files and resizes them
 base/                errors, files, JSON, base64, SIMD helpers
 ```
@@ -19,11 +22,25 @@ base/                errors, files, JSON, base64, SIMD helpers
 
 | Folder | Files |
 |---|---|
-| `model/` | `load` reads the checkpoint · `state` buffers and snapshots · `inputs` embeddings and n-gram rows · `prefill` chunks of up to 4096 tokens · `offload` the part of prefill that runs on the Neural Engine · `step` passes of 1 to 8 tokens · `draft` the MTP head · `sequence` the KV cache of one conversation · `vision` the vision tower · `profile` time per kernel |
+| `model/` | `model` the interface `Model` that the rest of the engine uses · `sequence` the KV cache of one conversation · `weights` reads safetensors and rearranges matrices for the kernels |
+| `qwen4/` | `load` reads the checkpoint · `state` buffers and snapshots · `inputs` embeddings and n-gram rows · `prefill` chunks of up to 4096 tokens · `offload` the part of prefill that runs on the Neural Engine · `step` passes of 1 to 8 tokens · `draft` the MTP head · `vision` the vision tower · `profile` time per kernel |
+| `glimmer/` | `load` · `state` · `pass` passes of every width · `dense_ops` picks the kernel for a matrix product · `drafter` the draft model DFlash-2 |
+| `text/` | `family` recognises a checkpoint by its config.json · `tokenizer` · `chat_format` the interface to a family's conversation format · `qwen4_format`, `glimmer_format` write prompts · `qwen4_reply`, `glimmer_reply` take replies apart |
 | `engine/` | `session_cache` reuse between requests · `generate` the generation loop · `drafter` chooses the tokens to check · `repeat_finder` · `sampler` |
 | `cli/` | `models` finds and names models · `settings` the default model and port · `service` the launchd agent · `launch` runs a coding agent on the server |
 | `server/` | `http` transport · `chat_request` and `chat_reply` the two directions of the protocol · `server` puts them together · `console` what the terminal shows · `turn_queue`, `stop_filter` |
 | `kernels/` | one file per building block, each with its step kernels first and its prefill kernels after. They are joined in the order the Makefile lists, embedded in the binary and compiled at startup. |
+
+## Adding a family of models
+
+1. Recognise its config.json in `text/family.cpp`, strictly: kernels for other shapes would give garbage.
+2. Write a `ChatFormat`: the prompt, the reply parser and the tokens that end a reply. Compare it with the model's own template, token by token.
+3. Subclass `Model` in a folder of its own, and create it in `loadModel` (`cli/session.mm`).
+4. Compare its logits with MLX at fp32, see `tests/model/README.md`.
+
+Sessions, sampling, drafting, the server and the commands work through these interfaces and need no change.
+
+The next sections, up to Images, are about Qwen4. Muse Glimmer has one of its own.
 
 ## Two paths through the model
 
@@ -33,7 +50,7 @@ base/                errors, files, JSON, base64, SIMD helpers
 
 On an M4 Max the GPU reads at most about 378 GB/s from main memory (shared and private buffers alike, measured on a 2 GB stream), so the 2.94 GB one pass reads need at least 7.8 ms. The kernels reach that rate when dispatches are allowed to overlap: with the barriers removed a 1-token pass runs in about 8.4 ms. The remaining 2.7 ms is the drain of 13 to 14 dependent dispatch groups per layer. Removing it would need a persistent kernel with a device-wide barrier, which the step path does not use.
 
-That makes long drafts worthwhile when they are likely to be right. `Drafter` takes them from two sources: the MTP head, which costs about 1 ms per token, and an earlier place in the context that continues the last few tokens, which is free. It learns during a generation how often each is right, and extends a draft as long as that should raise the tokens per second. One pass checks the draft together with the token before. Emitted tokens always come from the model's own logits, so drafts change the speed and not the choice. The next pass is encoded while the current one runs.
+That makes long drafts worthwhile when they are likely to be right. `Drafter` takes them from two sources: the MTP head, which costs about 1 ms per token, and an earlier place in the context that continues the last few tokens, which is free. It learns during a generation how often each is right, knows what passes and drafts cost from `Model::costs`, and extends a draft as long as that should raise the tokens per second. One pass checks the draft together with the token before. Emitted tokens always come from the model's own logits, so drafts change the speed and not the choice. The next pass is encoded while the current one runs.
 
 Every pass starts with the n-gram rows of its tokens, 16 per token, which the CPU copies from the file: about 0.2 ms per token, while the GPU has nothing to do. `Model::draft` hides most of it. The GPU signals each draft as soon as it is picked, and the CPU reads that token's rows while the GPU works on the next one.
 
@@ -61,7 +78,7 @@ Three choices were made for accuracy. The weights are fp16, because 8 bits per v
 
 ## Images
 
-An image becomes a grid of tokens of 32x32 pixels. In the prompt they are placeholders, all the same token. `renderPrompt` puts in as many as the image needs and notes where they are (`ImageSpan`). It knows that from the size in the file's header.
+An image becomes a grid of tokens of 32x32 pixels. In the prompt they are placeholders, all the same token. `Qwen4Format` puts in as many as the image needs and notes where they are (`ImageSpan`). It knows that from the size in the file's header.
 
 `Vision::look` turns the pixels into one embedding per token: 27 transformer blocks over patches of 16x16 pixels, then a merger that joins 2x2 of them. It runs on the GPU before the prefill, in fp32 except for the queries, keys and values, and borrows its buffers. Its weights, 0.9 GB, are read when a prompt brings a new image, which takes less than 0.1 s from the page cache, and are freed after it. Up to 128 MB of embeddings are kept, in case a conversation has to be read again. In prefill, `pf_image` writes them over those of the placeholders.
 
@@ -75,7 +92,25 @@ Every patch attends to every other, so the time grows faster than the number of 
 
 The kernels work on whole tiles, so the rows that fill up the last one hold what an earlier pass left there. Multiplying by zero does not remove it if it is a NaN. `build/tests/vision` fills the buffers with NaN to find such places.
 
-## State
+## Muse Glimmer
+
+52 layers of attention and a wide MLP, with no experts: every token needs all 27 billion weights. Three layers of four see the last 2,048 tokens, the fourth sees everything and has no positions.
+
+**Matrices** are nearly all of the work, so one kernel decides the speed. `kernels/dense.metal` describes its layout: each lane of a simdgroup finds its share of 8 rows by 64 columns in 8 consecutive bytes, with the sign bit flipped so that the values are centred. The products are summed in fp16 over the 64 columns that share a scale, and from there on in fp32. The bias of a group only needs the sum of its inputs, which whoever writes the inputs adds up (`put_input`). Matrices of 5 and 6 bits keep the bits below the upper 4 in a second buffer. The loader rearranges all of this from 12 threads while it reads.
+
+The same kernel serves both paths, with different tiles: 64 rows by 32 tokens for prompts, where it reaches 11.5 TFLOPS, and 8 tokens with several simdgroups per row for generation. One token has a kernel without matrix units, which gets its speed from memory alone.
+
+**Time.** A pass reads 15.8 GB, so one token takes 49 ms. Up to 8 tokens take 54 ms, and about 62 once the GPU has been busy for a while. That is why drafts always fill a pass.
+
+**Drafts** come from DFlash-2, a model of 5 layers. Unlike an MTP head it guesses a whole block at once: the last token and 7 masks go in, with the streams that the large model left after 5 of its layers as context, and 16 candidates come out for each place. A small table of which token follows which then picks one per place, on the CPU. A block takes 9 ms.
+
+**Sampling.** A draft of the likeliest tokens would often miss at temperature 1, where the model itself picks others. So both pick with the same `Dice`: the random part of the choice depends only on the seed, the place in the reply and the token (the Gumbel-max trick). Where the two distributions are alike, so are the tokens. What is emitted is still the model's own choice, with the same chances as without drafts.
+
+**State.** The layers with a window, and the draft model, keep the last 4,096 positions in rings that belong to the model; a snapshot copies the 2,048 that can still be seen, 124 MB with the draft model. The other 13 layers keep 13 KB per token in the sequence, in fp16. A chunk is shorter than the part of the ring that nobody sees, so snapshots can be taken anywhere in it afterwards, and chunks need not end at the marks.
+
+**The Neural Engine** is not used. It was fast enough in a test, 7 to 9 TFLOPS, but Core ML only keeps matrices there that have one scale per row. This checkpoint has one per 64 values, and in that format the product ran on the CPU. Copies in fp16 would take 5.4 GB for every tenth of the model, and in int8, with less accuracy, half of that.
+
+## State of Qwen4
 
 | | Size | Rewinding |
 |---|---|---|
@@ -100,10 +135,10 @@ At most 12 snapshots are kept. The one that is cheapest to recompute goes first.
 
 ## Memory while idle
 
-The weights are copies in ordinary memory, 20 GB, so macOS could only reclaim them by swapping. The server therefore frees them after a while (`Model::sleep`) and reads them again for the next request (`Model::wake`). Sequences and snapshots stay.
+The weights are copies in ordinary memory, 19 to 20 GB, so macOS could only reclaim them by swapping. The server therefore frees them after a while (`Model::sleep`) and reads them again for the next request (`Model::wake`). Sequences and snapshots stay.
 
-The n-gram table is never loaded. Each prompt token needs 48 small reads from it, so a chunk does up to 200,000, from 64 threads: the SSD is only fast with many requests in flight.
+Qwen4's n-gram table is never loaded. Each prompt token needs 48 small reads from it, so a chunk does up to 200,000, from 64 threads: the SSD is only fast with many requests in flight.
 
 ## Numerics
 
-Passes of different widths round differently. So do the GPU and the Neural Engine. When two tokens are nearly tied, greedy output can therefore depend on the draft depth, on what was cached, or on whether the Neural Engine was ready yet. Resuming from a snapshot repeats the same computation exactly. The developer tools (`force`, `logits`, `check`) never use it, so their output can be compared between builds.
+Passes of different widths round differently. So do the GPU and the Neural Engine. When two tokens are nearly tied, greedy output can therefore depend on the draft depth, on what was cached, or on whether the Neural Engine was ready yet. Resuming from a snapshot repeats the same computation exactly with Qwen4; Muse Glimmer cuts its chunks differently then, and rounds differently. The developer tools (`force`, `logits`, `check`) never use it, so their output can be compared between builds.

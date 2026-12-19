@@ -1,21 +1,26 @@
-# qwen-mlx
+# metalinfer
 
-A small, fast inference engine for **Qwen4-35B-A3B** on Apple Silicon, written from scratch in C++ and Metal. It is built to run a coding agent locally, with a context of 262,144 tokens.
+A small, fast inference engine for large language models on Apple Silicon, written from scratch in C++ and Metal. It is built to run a coding agent locally, with a context of 262,144 tokens, and has kernels of its own for each family of models:
+
+| | Model | Format |
+|---|---|---|
+| **Qwen4-35B-A3B** | [`mlx-community/Qwen4-35B-A3B-oQ4e-mtp`](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ4e-mtp) and finetunes in the same quantisation, such as `mlx-community/Swift-Qwen4-35B-A3B-oQ4e-mtp` | oQ4e |
+| **Muse Glimmer 1.5 30B** | `mlx-community/Muse-Glimmer-1.5-30B-oQ4e`; text only so far | 4 to 6 bits per matrix, in groups of 64 |
 
 - No Python and no dependencies beyond macOS. It reads the MLX-format weights directly but does not use the MLX library.
-- OpenAI-compatible server with streaming, tool calls, reasoning and image input, plus a terminal chat.
-- Prompts are processed by the GPU and the Neural Engine together, 1.3 to 1.6 times as fast as by the GPU alone.
+- OpenAI-compatible server with streaming, tool calls and reasoning, plus a terminal chat. Qwen4 also takes images.
+- Prompts for Qwen4 are processed by the GPU and the Neural Engine together, 1.3 to 1.6 times as fast as by the GPU alone.
 - Conversations stay cached, so each turn only processes the tokens that are new.
-- Speculative decoding from two sources: the model's own MTP head, and repetitions of the context, which make edits to existing code fast.
-- The 12.8 GB n-gram table is streamed from SSD and never fully loaded.
+- Speculative decoding from two sources: a draft head or draft model, and repetitions of the context, which make edits to existing code fast. Drafts never change what the model would have said.
+- Qwen4's 12.8 GB n-gram table is streamed from SSD and never fully loaded.
 
-It runs this one model, [`mlx-community/Qwen4-35B-A3B-oQ4e-mtp`](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ4e-mtp), and finetunes of it in the same oQ4e quantisation, such as `mlx-community/Swift-Qwen4-35B-A3B-oQ4e-mtp`. The kernels are specialised for its shapes and quantisation.
+The kernels are specialised for the shapes of these models, so other sizes of the same families do not run.
 
 ## Requirements
 
-- An Apple Silicon Mac with 36 GB of memory or more. With a full context the engine was measured at 27 GB, which leaves little for other apps on a 36 GB Mac. `--no-ane` turns the Neural Engine off, which was measured at 2 GB less. While it looks at a new image, the engine needs about 1.5 GB more.
+- An Apple Silicon Mac with 36 GB of memory or more. With Qwen4 and a full context the engine was measured at 27 GB, which leaves little for other apps on a 36 GB Mac. `--no-ane` turns the Neural Engine off, which was measured at 2 GB less. While it looks at a new image, the engine needs about 1.5 GB more.
 - macOS 15 or later, and the Xcode command line tools.
-- 33 GB of disk space for the model, preferably on the internal SSD.
+- Disk space for the model, preferably on the internal SSD: 33 GB for Qwen4, 22 GB for Muse Glimmer with its draft model.
 
 Developed and tested only on an M4 Max (32-core GPU, 36 GB) with macOS 27.
 
@@ -25,16 +30,26 @@ Developed and tested only on an M4 Max (32-core GPU, 36 GB) with macOS 27.
 hf download mlx-community/Qwen4-35B-A3B-oQ4e-mtp \
     --local-dir ~/Models/mlx-community/Qwen4-35B-A3B-oQ4e-mtp
 make install          # to ~/.local/bin; PREFIX=/usr/local make install for another place
-qwen-mlx chat
+metalinfer chat
 ```
 
-The binary is self-contained, so you can delete the repository afterwards. To uninstall, run `make uninstall`, or `qwen-mlx service stop` and delete the binary.
+Muse Glimmer needs a second, small model to generate fast, DFlash-2 with 4 bits in MLX format:
+
+```sh
+hf download mlx-community/Muse-Glimmer-1.5-30B-oQ4e --local-dir ~/Models/mlx-community/Muse-Glimmer-1.5-30B-oQ4e
+hf download kaisers/Muse-Glimmer-1.5-30B-DFlash2-MLX-4bit --local-dir ~/Models/kaisers/Muse-Glimmer-1.5-30B-DFlash2-MLX-4bit
+metalinfer chat --model glimmer
+```
+
+The draft model is found by itself, wherever models are looked for; `metalinfer models` shows it, and `--draft-model DIR` names another one. Without it everything works, only slower.
+
+The binary is self-contained, so you can delete the repository afterwards. To uninstall, run `make uninstall`, or `metalinfer service stop` and delete the binary.
 
 ## Use it with a coding agent
 
 ```sh
-qwen-mlx serve                # in one terminal, or `qwen-mlx service start` for the background
-qwen-mlx launch opencode      # in another; or qwen, or pi; arguments after the name go to the agent
+metalinfer serve                # in one terminal, or `metalinfer service start` for the background
+metalinfer launch opencode      # in another; or qwen, or pi; arguments after the name go to the agent
 ```
 
 `launch` points the agent at the server that is running, for this session, under the name of its model. It does not start a server. Your agent's own settings are not changed.
@@ -42,9 +57,9 @@ qwen-mlx launch opencode      # in another; or qwen, or pi; arguments after the 
 The server can also run in the background:
 
 ```sh
-qwen-mlx service start            # also starts it after every login
-qwen-mlx service status
-qwen-mlx service stop             # also ends the start at login
+metalinfer service start            # also starts it after every login
+metalinfer service status
+metalinfer service stop             # also ends the start at login
 ```
 
 It loads the model with the first request, which takes about 6 seconds, and frees that memory after 30 minutes without one. Conversations stay cached meanwhile, so the next message only waits for the model. `--idle MIN` changes the time, and `--idle 0` keeps the model loaded. The other server options work here too, for example `--ctx`.
@@ -55,11 +70,11 @@ For any other client, the API is at `http://localhost:8080/v1`; it accepts any m
 
 ## Images
 
-The coding agents above can pass images to the model, such as screenshots. In the terminal:
+With Qwen4 only. The coding agents above can pass images to the model, such as screenshots. In the terminal:
 
 ```sh
-qwen-mlx gen "What is wrong in this dialog?" --image screenshot.png    # --image may be repeated
-qwen-mlx chat                                                          # then: /image screenshot.png
+metalinfer gen "What is wrong in this dialog?" --image screenshot.png    # --image may be repeated
+metalinfer chat                                                          # then: /image screenshot.png
 ```
 
 API clients send them as `image_url` parts with a `data:` URL. The server does not download images from other addresses; the model is told that one was left out. PNG, JPEG, HEIC, WebP, GIF (its first frame) and whatever else macOS can read will do.
@@ -69,28 +84,33 @@ An image takes one token per 32x32 pixels. Larger ones are scaled down to 1.5 me
 ## Choose a model
 
 ```sh
-qwen-mlx models               # what is on this Mac and can run
-qwen-mlx use swift            # make it the default; part of the name is enough
-qwen-mlx chat --model swift   # only this time
+metalinfer models               # what is on this Mac and can run
+metalinfer use swift            # make it the default; part of the name is enough
+metalinfer chat --model swift   # only this time
 ```
 
-Models are found in `~/Models`, in LM Studio's folder and in the Hugging Face cache. `--model` and `$QWEN_MLX_MODEL` also take a directory. A running service keeps its model until you start it again.
+Models are found in `~/Models`, in LM Studio's folder and in the Hugging Face cache. `--model` and `$METALINFER_MODEL` also take a directory. A running service keeps its model until you start it again.
+
+The engine was once called `qwen-mlx`. It still reads the settings saved under that name, and `metalinfer service start` replaces a service registered under it.
 
 ### What the server shows
 
-In a terminal, `qwen-mlx serve` shows the request it is working on, one line for each finished one, and the averages while it waits. **PP** is the speed of reading the prompt, without the cached part but with the time for new images, and **GEN** the speed of writing the reply. The text of conversations is never shown. The service writes the same numbers to its log as plain lines. `NO_COLOR=1` turns the colours off.
+In a terminal, `metalinfer serve` shows the request it is working on, one line for each finished one, and the averages while it waits. **PP** is the speed of reading the prompt, without the cached part but with the time for new images, and **GEN** the speed of writing the reply. The text of conversations is never shown. The service writes the same numbers to its log as plain lines. `NO_COLOR=1` turns the colours off.
 
 ### Server notes
 
 - **There is no authentication.** The server only listens on localhost unless you pass `--host`.
 - Requests are answered one at a time, in order. Waiting requests get keep-alive messages.
 - A cancelled request keeps the part of the prompt it had already processed.
-- `reasoning_effort` takes `xhigh`, `high` (default), `low` and `off`. Other common names are mapped to these.
+- `reasoning_effort` takes `xhigh`, `high` (default), `medium`, `low` and `off`. Other common names are mapped to these, and `medium` is the same as `high` for Qwen4. Muse Glimmer may still think a little when it is `off` and there are tools.
+- Temperature, top-k and top-p come from the model's `generation_config.json` unless the request or the command line sets them.
 - Not supported: audio and video, forced tool choice, JSON schema output, and the Anthropic and OpenAI Responses APIs.
 
 ## Performance
 
 Measured on an M4 Max (32-core GPU, 36 GB).
+
+### Qwen4-35B-A3B
 
 | | |
 |---|---|
@@ -107,11 +127,25 @@ Measured on an M4 Max (32-core GPU, 36 GB).
 
 The time for an image comes on top of processing its tokens like any others. It is only needed once: later turns of the conversation find the image in the cache.
 
-Generation speed depends on how predictable the text is. `--draft` limits how many tokens the MTP head proposes per pass.
+Generation speed depends on how predictable the text is. `--draft` limits how many tokens are proposed per pass.
+
+### Muse Glimmer 1.5 30B
+
+With the draft model, greedy, in two runs through the server:
+
+| | |
+|---|---|
+| Generation, rewriting an existing file | 94–126 tok/s |
+| Generation, new code | 61–88 tok/s |
+| Generation, short chats | 36–46 tok/s |
+| Generation without speculative decoding | 20 tok/s |
+| Prompt processing, 2k to 8k tokens | 162–184 tok/s |
+
+Every token needs the whole model, where Qwen4 only needs a few of its experts. That makes long prompts slow: 7,460 tokens take 41 to 45 seconds. The cache matters all the more.
 
 ### The Neural Engine
 
-It takes over most of the dense matrices while the GPU does attention and the experts. Generation does not use it. With `--no-ane`, the same prompts run at 1,110–1,270 tok/s (2k to 8k tokens) and 972 tok/s (255,611 tokens).
+Qwen4 uses it for prompts. It takes over most of the dense matrices while the GPU does attention and the experts. Generation does not use it. With `--no-ane`, the same prompts run at 1,110–1,270 tok/s (2k to 8k tokens) and 972 tok/s (255,611 tokens).
 
 - It is ready a few seconds after the model, or later the first time a model is used, because macOS has to compile its programs. Until then the GPU works alone.
 - macOS keeps the compiled programs, about 3 GB per model, in a system cache that it manages itself.
@@ -122,19 +156,21 @@ Prompt processing slows down after some 10 seconds of continuous work, probably 
 
 ## Accuracy
 
+### Qwen4-35B-A3B
+
 Checked against the MLX implementation at full precision (fp32), on 648 positions over eight prompts of 5 to 30,000 tokens:
 
 | | Same top token | Mean logit difference, range over prompts |
 |---|---|---|
-| qwen-mlx | 637 / 648 | 0.20–0.30 |
+| metalinfer | 637 / 648 | 0.20–0.30 |
 | MLX, bf16 | 627 / 648 | 0.28–0.41 |
 
 This table is for the GPU alone. With the Neural Engine, prompts come out between the two. On another 8,192 positions of one text, also against fp32:
 
 | | Same top token | KL divergence |
 |---|---|---|
-| qwen-mlx, `--no-ane` | 98.1% | 0.0033 |
-| qwen-mlx | 97.6% | 0.0048 |
+| metalinfer, `--no-ane` | 98.1% | 0.0033 |
+| metalinfer | 97.6% | 0.0048 |
 | MLX, bf16 | 97.0% | 0.0080 |
 
 The comparison stops at 30,000 tokens. Beyond that, the check was a retrieval test: in a 255,611-token prompt, three facts hidden at 10%, 50% and 95% were all found.
@@ -143,10 +179,14 @@ For images, the vision tower was compared on four pictures of 152 to 2,040 token
 
 | | Same top token | KL divergence, over the 20 likeliest tokens |
 |---|---|---|
-| qwen-mlx, `--no-ane` | 324 / 335 | 0.010 |
+| metalinfer, `--no-ane` | 324 / 335 | 0.010 |
 | MLX, bf16 | 320 / 335 | 0.033 |
 
 The KV cache is stored in 8 bits, which costs a little accuracy and keeps a full context at about 3.3 GB.
+
+### Muse Glimmer 1.5 30B
+
+Against MLX at fp32, on 258 positions after prompts of 4 and 3,301 tokens: 257 have the same top token, and the two candidates of the other one are 0.0014 apart. The logits are off by 0.005 and 0.008 on average, and the KL divergence is below 0.00002. The KV cache is stored in fp16.
 
 ## Development
 
@@ -155,4 +195,4 @@ make test           # unit tests, no model needed
 make model-tests    # tests against the model, see tests/model/README.md
 ```
 
-[docs/architecture.md](docs/architecture.md) describes the structure of the code and the main design decisions. `qwen-mlx prof` shows the GPU time per kernel.
+[docs/architecture.md](docs/architecture.md) describes the structure of the code and the main design decisions. [docs/performance.md](docs/performance.md) has the limits of the hardware and what was tried to get closer to them. `metalinfer prof` shows the GPU time per kernel.

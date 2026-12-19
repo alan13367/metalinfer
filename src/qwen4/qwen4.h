@@ -1,0 +1,137 @@
+#pragma once
+#include "qwen4/config.h"
+#include "qwen4/layers.h"
+#include "qwen4/offload.h"
+#include "model/model.h"
+#include "qwen4/tiled.h"
+#include "qwen4/vision.h"
+#include <array>
+#include <vector>
+
+/// Qwen4-35B-A3B in oQ4e: linear attention, sparse attention, hyper-connections
+/// and 256 experts. The kernels are specialised for its shapes.
+class Qwen4 final : public Model {
+public:
+    static constexpr int kChunk = 4096;   // tokens per prefill chunk
+    static constexpr int kGpuChunk = 2048;   // the same without the Neural Engine, where more gain nothing
+
+    void load(const std::string& dir, const ModelOptions& options) override;
+    void sleep() override;
+    void wake() override;
+    bool shared() const override { return offload.ready(); }
+    bool sees() const override { return vision.present(); }
+    void reset() override;
+    void attach(Sequence* to) override;
+    void ensure(int tokens) override;
+    size_t snapBytes() const override;
+    void save(MBuf blob) override;
+    void restore(MBuf blob, int at) override;
+    bool prefill(const int* ids, int n, const PrefillHooks* hooks = nullptr, const std::vector<ImageSpan>& images = {}) override;
+    void step(const int* ids, int T) override;
+    void commit(int accepted) override;
+    int draft(int next, int* out, int k, const Dice& dice, int place) override;
+    using Model::draft;
+    float* logits(int t = 0) const override { return (float*)s.logits.host() + (size_t)t * cfg.vocab; }
+    DraftCosts costs() const override { return {.pass = 11.5, .many = 1.2, .check = 1.2, .draft = 0, .token = 0.95, .depth = 6}; }
+    void profile(int T, int ctx) override;
+
+private:
+    static constexpr int kDraftVocab = 131072;   // the draft only considers the most common tokens
+    static constexpr int kPleRing = 8192; // PLE conv history (power of two, > kChunk + 9)
+    static constexpr int kHidden = 512;   // hidden streams kept for the draft head (power of two)
+    static constexpr int kStepInputs = 3; // in[] slot of step(); prefill uses the ones before
+    static constexpr int kGrow = 32768;   // KV cache growth step, tokens
+    static constexpr size_t kScores = 16 << 20;   // block scores held at once
+    static constexpr size_t kArena = 24640;       // scratch floats per token that stages share
+    static constexpr int kParts = 4;              // of a chunk shared with the Neural Engine
+    static constexpr int kMinShared = 384;        // smallest chunk worth sharing with the Neural Engine
+
+    Qwen4Config cfg;
+    WeightStore ws;
+    QMat embed, lmHead;
+    HcW mixer;
+    struct { HcW mixer; QMat fcE, fcH; MBuf normE, normH; } mtp;
+    std::vector<LayerW> layers;           // the MTP layer, if any, comes last
+    bool speculate = false, useAne = false;
+
+    // --- live state: the recurrences at the current position.
+    int replays = 0, replaySlot = 0;      // accepted updates gdnState does not have yet
+    std::vector<MBuf> gdnState, gdnReplay, gdnRing, idxRaw;
+    MBuf pleRing, ropeFreq;
+    int mtpPos = 0;                       // positions the draft head has seen
+    MBuf hidden;                          // ring of final hidden streams
+    int stepT = 0;                        // tokens of the uncommitted step()
+
+    struct Scratch {
+        MBuf x, nrm, dn, mxd, br, p, gy, q, rl, idx, sc, slot, act, sact, sg, plE, plP, plG, iq, score, sel, logits, par, settle;
+        MBuf mE, mEn, mEp, mHn, mHp, mLog, mIds, mOut, mBest;
+        MBuf up, qkv, sg2, xout, shd, ord, inv, task, args, rms;   // prefill only
+    } s;
+    MBuf arena;
+    Offload offload;
+    Vision vision;
+    struct Inputs { MBuf ids, rows; } in[kStepInputs + 1];
+    typedef std::array<int, 3> Ngram;     // a token and the two before it, which choose its table rows
+    Ngram stepRows[kStep];                // whose rows in[kStepInputs] holds
+    struct Pipes {
+        Pipe proj, head, hcDown, oproj, hcUp, gdnProj, router, topk, glu, sglu, moeDown;
+    } one, multi;
+    struct { Pipe hcNorm, attnPrep, idxKeys, idxRaw, idxQuery, idxScore, idxSelect, attnStep, attnShort, attnBatch, gdnStep, pleGate, pleAdd; } ps;
+    struct {
+        Pipe embed, image, rows, score, dot, hcAct, hcMix, conv, ring, gdn, gnorm, glu, sort, xglu, xdown, moeSum;
+    } pf;
+    struct { Tiled wide, up, proj, oproj, router, sglu, sdown; } qmm;
+    Pipe sharedDown, pRms, pMtpSum, pHidden, pArgPart, pArgPick, pAnePut, pAneGet, pAnePutGates, pAneGetGates, pAneNorm, pAneStream, pAneAdd;
+
+    struct Ahead { Cmd cmd; int limit = 0; } ahead[kStep + 1];   // passes encoded in advance, by width
+    Cmd lastPass;
+    double napSec[kStep + 1] = {0};       // how long step() may sleep before polling
+
+    void loadWeights();
+    HcW loadHc(const std::string& prefix);
+    AttnW loadAttn(const std::string& prefix);
+    GdnW loadGdn(const std::string& prefix);
+    MoeW loadMoe(const std::string& prefix);
+    PleW loadPle(const std::string& prefix);
+    void loadPipelines();
+    static void layoutArena(Scratch& s, MBuf arena, size_t T);
+    void allocState();
+    void clearState();
+    /// Token i of a list and the two before it.
+    Ngram ngramAt(const std::vector<int>& tokens, int i) const;
+    /// Where the 16 table rows of a token are.
+    static void ngramRows(const PleW& pw, const Ngram& tok, NgramRow* out);
+    void readStepRows(const Ngram* tok, int first, int n);
+    void readInputs(const Inputs& to, int first, int T);
+    void encodeInputs(Cmd& c, const Inputs& from, int T);
+    template <class Fn> void statePieces(int at, Fn f) const;
+    void encodeState(Cmd& c, MBuf blob, int at, bool save);
+    enum Mul { kProj, kHead, kDown, kOut, kGdnProj };
+    void encodeMul(Cmd& c, Mul kind, const QMat& w, MBuf x, MBuf y, int T, int rows, MBuf ring = {}, MBuf conv = {}, Arg at = 0);
+    /// Whether a context of n tokens has more key blocks than attention may use.
+    static bool needsSparse(int n) { return n / 4 > 512; }
+    void encodeAttn(Cmd& c, int li, int T, Arg at, int limit);
+    void encodeHC(Cmd& c, const HcW& h, int T, bool write);
+    void encodeMoe(Cmd& c, const MoeW& m, int T);
+    void encodeGdnStep(Cmd& c, int li, int T, MBuf replay);
+    void encodeSettle(Cmd& c);
+    void encodeLayer(Cmd& c, int li, int T, Arg at, int limit, bool write);
+    void encodeChunkHC(Cmd& c, const HcW& h, int T, bool write);
+    void encodeChunkMix(Cmd& c, const HcW& h, int T);
+    // Parts of a layer for a chunk.
+    void encodePle(Cmd& c, int li, int T, int at, bool write);
+    void encodeMixer(Cmd& c, int li, int T, int at);
+    void encodeRouting(Cmd& c, int li, int T);
+    void encodeExperts(Cmd& c, int li);
+    void encodeExpertsOut(Cmd& c, int li, int T);
+    void encodeChunk(Cmd& c, int li, int T, int at, bool write);
+    Scratch partScratch(int index, int first, int size) const;
+    void encodeShared(Cmd& c, int T);
+    void encodeHidden(Cmd& c, MBuf x, Arg at, int T);
+    void encodeMtp(Cmd& c, MBuf streams, MBuf next, int T, int at, bool logits);
+    int encodeCatchUp(Cmd& c, int next, bool logits);
+    void flushMtp(int next);
+    void encodeStep(Cmd& c, int T, int limit, bool allLogits);
+    void setPassArgs();
+    void dropAhead() { for (Ahead& a : ahead) a = {}; }
+};

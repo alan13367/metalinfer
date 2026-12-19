@@ -1,7 +1,7 @@
 // Prefill shared between the GPU and the Neural Engine.
-#include "model/offload.h"
-#include "model/internal.h"
-#include "model/model.h"
+#include "qwen4/offload.h"
+#include "qwen4/internal.h"
+#include "qwen4/qwen4.h"
 #include <algorithm>
 #include <arm_neon.h>
 #include <bit>
@@ -199,7 +199,7 @@ const std::vector<Offload::Step>& Offload::plan(int parts, const std::vector<Lay
 
 /// The scratch buffers of one part of a chunk, tokens [first, first + size), so
 /// that every part can be in another stage.
-Model::Scratch Model::partScratch(int index, int first, int size) const {
+Qwen4::Scratch Qwen4::partScratch(int index, int first, int size) const {
     Scratch r = s;
     const size_t t = (size_t)first * F;
     layoutArena(r, arena.at(t * kArena), (size + 31) / 32 * 32);
@@ -213,7 +213,7 @@ Model::Scratch Model::partScratch(int index, int first, int size) const {
 /// All layers for a chunk of T tokens, in parts that take turns on the GPU while
 /// the others are on the Neural Engine. Nothing is left to add to the residual
 /// streams afterwards.
-void Model::encodeShared(Cmd& c, int T) {
+void Qwen4::encodeShared(Cmd& c, int T) {
     // More parts keep the GPU busier, but its kernels like large ones.
     const int tileCount = (T + kAneTokens - 1) / kAneTokens, parts = T <= 1024 ? 2 : T <= 2048 ? 3 : kParts;
     const Scratch whole = s;
