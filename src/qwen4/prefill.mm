@@ -115,12 +115,14 @@ void Qwen4::encodeChunk(Cmd& c, int li, int T, int at, bool write) {
 bool Qwen4::prefill(const int* ids, int n, const PrefillHooks* hooks, const std::vector<ImageSpan>& images) {
     const int end = pos + n;
     check(n > 0 && end <= maxSeq, "sequence too long");
+    // The weights of the tower go in any case, also after an error.
+    struct Tidy { Vision& v; ~Tidy() { v.tidy(); } } tidy{vision};
     // Before anything else changes, because a damaged picture ends it here. The
     // vision tower borrows buffers that hold nothing between two passes.
     for (const ImageSpan& i : images) {
         if (i.end() <= pos || i.at >= end || vision.ready(*i.image)) continue;
         vision.look(*i.image, {s.x, s.nrm, arena});
-        if (hooks && hooks->progress && !hooks->progress(pos)) { vision.tidy(); return false; }
+        if (hooks && hooks->progress && !hooks->progress(pos)) return false;
     }
     flushMtp(ids[0]);
     ensure(end + 3 * kStep);
@@ -224,6 +226,5 @@ bool Qwen4::prefill(const int* ids, int n, const PrefillHooks* hooks, const std:
         throw;
     }
     if (pos < end) seq->cut(pos);
-    vision.tidy();
     return pos == end;
 }
