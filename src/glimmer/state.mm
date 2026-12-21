@@ -1,6 +1,7 @@
 // Buffers, sequences and state snapshots.
 #include "glimmer/glimmer.h"
 #include <algorithm>
+#include <climits>
 #include <cstring>
 
 using namespace glimmer;
@@ -17,6 +18,8 @@ void Glimmer::allocState() {
     s.br = al(T * kHidden * F);
     s.logits = al((size_t)kStep * nVocab * F);
     s.ids = al(T * sizeof(int)); s.stepIds = al(kStep * sizeof(int)); s.par = al(sizeof(int));
+    s.depth = al(kStep * sizeof(int)); s.sees = al(kStep * sizeof(int)); s.line = al(T * sizeof(int));
+    for (size_t i = 0; i < T; i++) ((int*)s.line.host())[i] = (int)i;
     ringK.resize(layers.size());
     ringV.resize(layers.size());
     for (size_t i = 0; i < layers.size(); i++) {
@@ -69,6 +72,19 @@ void Glimmer::ensure(int tokens) {
     }
     seq->cap = cap;
     dropAhead();
+}
+
+void Glimmer::moveState(int from, int to) {
+    auto move = [&](const MBuf& b, size_t base, size_t vec, int mask) {
+        memcpy((char*)b.host() + base + (to & mask) * vec, (const char*)b.host() + base + (from & mask) * vec, vec);
+    };
+    for (size_t i = 0; i < layers.size(); i++) {
+        move(full[i] ? seq->k[i] : ringK[i], 0, kVec, full[i] ? INT_MAX : kRing - 1);
+        move(full[i] ? seq->v[i] : ringV[i], 0, kVec, full[i] ? INT_MAX : kRing - 1);
+    }
+    for (int i = 0; speculate && i < GlimmerDrafter::kLayers; i++)
+        for (const MBuf& b : {drafter.ringK, drafter.ringV}) move(b, (size_t)i * kRing * GlimmerDrafter::kVec, GlimmerDrafter::kVec, kRing - 1);
+    seq->history[to] = seq->history[from];
 }
 
 /// Calls f(live buffer, live offset, blob offset, bytes) for every piece of state

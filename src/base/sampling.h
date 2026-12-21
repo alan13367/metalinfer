@@ -21,4 +21,7 @@ struct Dice {
     /// One of n candidates, sorted from the largest logit down, for the token
     /// number `place` of the reply. Applies temperature and top-p, not top-k.
     int pick(const std::pair<float, int>* top, int n, int place) const;
+    /// What pick() compares: the largest score wins. -INFINITY for what top-p
+    /// excludes.
+    void score(const std::pair<float, int>* top, int n, int place, double* scores) const;
 };

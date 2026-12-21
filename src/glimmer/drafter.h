@@ -26,7 +26,8 @@ public:
     int tapAfter(int layer) const;
     MBuf taps, tapSums;                      // [token][5][hidden]
     /// Turns the streams of T tokens from position `at` on into context.
-    void encodeContext(Cmd& c, int T, Arg at, MBuf fused, MBuf in, MBuf sums, MBuf p, MBuf ropeFreq);
+    /// `depth`: their distances from there.
+    void encodeContext(Cmd& c, int T, Arg at, MBuf depth, MBuf fused, MBuf in, MBuf sums, MBuf p, MBuf ropeFreq);
 
     /// What a draft shares with the large model.
     struct Shared {
@@ -34,8 +35,10 @@ public:
         const Dense& head;
         MBuf x, in, sums, p, act, actSums, q, y, ySums, br, ropeFreq, par;
     };
-    /// Drafts up to 7 tokens to follow `next`, which goes to the position in par.
-    int draft(int next, int* out, int k, const Dice& dice, int place, const Shared& shared);
+    /// Drafts up to 7 tokens to follow `next`, which goes to the position in par. With
+    /// `after` they are a tree, as in Model::draft: the k places in it that are
+    /// likeliest to be reached.
+    int draft(int next, int* out, int* after, int k, const Dice& dice, int place, const Shared& shared);
     /// Forgets the pass encoded in advance.
     void drop() { ready = false; ahead = {}; }
 
@@ -63,4 +66,6 @@ private:
     bool ready = false;
 
     void encode(Cmd& c, const Shared& shared);
+    /// Picks the drafts from what the GPU left in logits and rank.
+    int grow(int next, int* out, int* after, int k, const Dice& dice, int place) const;
 };

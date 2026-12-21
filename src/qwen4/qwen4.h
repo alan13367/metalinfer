@@ -27,9 +27,9 @@ public:
     void save(MBuf blob) override;
     void restore(MBuf blob, int at) override;
     bool prefill(const int* ids, int n, const PrefillHooks* hooks = nullptr, const std::vector<ImageSpan>& images = {}) override;
-    void step(const int* ids, int T) override;
-    void commit(int accepted) override;
-    int draft(int next, int* out, int k, const Dice& dice, int place) override;
+    void step(const int* ids, int T, const int* after) override;
+    void commit(int accepted, const int* path) override;
+    int draft(int next, int* out, int k, const Dice& dice, int place, int* after) override;
     using Model::draft;
     float* logits(int t = 0) const override { return (float*)s.logits.host() + (size_t)t * cfg.vocab; }
     DraftCosts costs() const override { return {.pass = 11.5, .many = 1.2, .check = 1.2, .draft = 0, .token = 0.95, .depth = 6}; }

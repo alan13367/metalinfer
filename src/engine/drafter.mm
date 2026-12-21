@@ -1,6 +1,7 @@
 #include "engine/drafter.h"
 #include <algorithm>
 #include <cmath>
+#include <numeric>
 
 void Drafter::Trust::learn(int ok, int drafted) {
     const double keep = 0.97;
@@ -29,8 +30,9 @@ struct Plan {
     }
 };
 
-int Drafter::propose(int* out, int most) {
+int Drafter::propose(int* out, int* after, int most) {
     fromHead = fromRepeat = 0;
+    std::iota(after, after + most, 0);
     if (maxDepth == 0 || most < 1) return 0;
     finder.add(text, (int)text.size() - 1);
     auto available = [&](const RepeatFinder::Match& r) { return r.length ? (int)text.size() - r.next : 0; };
@@ -46,18 +48,19 @@ int Drafter::propose(int* out, int most) {
         return fromRepeat;
     }
 
-    fromHead = m.draft(text.back(), out, byHead.drafts, dice, (int)text.size() - first);
+    fromHead = m.draft(text.back(), out, byHead.drafts, dice, (int)text.size() - first, after);
     if (fromHead < 1) return 0;
+    for (int i = 0; i < fromHead; i++) if (after[i] != i) return fromHead;   // a tree, which has no single end
     // The drafts may have run into a repetition that carries on after them.
     const size_t size = text.size();
     text.insert(text.end(), out, out + fromHead);
-    const RepeatFinder::Match after = finder.find(text);
-    if (after.length)
-        byHead.extend(std::pow(byModel.chance(), fromHead), repeat[classOf(after.length)].chance(), true, std::min(most, fromHead + available(after)));
+    const RepeatFinder::Match again = finder.find(text);
+    if (again.length)
+        byHead.extend(std::pow(byModel.chance(), fromHead), repeat[classOf(again.length)].chance(), true, std::min(most, fromHead + available(again)));
     fromRepeat = byHead.drafts - fromHead;
-    std::copy_n(text.begin() + after.next, fromRepeat, out + fromHead);
+    std::copy_n(text.begin() + again.next, fromRepeat, out + fromHead);
     text.resize(size);
-    matched = after.length;
+    matched = again.length;
     return fromHead + fromRepeat;
 }
 

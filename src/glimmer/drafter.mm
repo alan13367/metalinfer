@@ -2,11 +2,14 @@
 #include "base/json.h"
 #include "base/simd.h"
 #include <algorithm>
+#include <cmath>
 #include <utility>
 
 using namespace glimmer;
 
 static constexpr int kRank = 256, kCandidates = 16, kDyn = 1664;
+static constexpr int kBranches = 4;      // most drafts for what follows one token
+static constexpr double kTrust = 0.7;    // the draft model is surer of itself than it should be
 
 void GlimmerDrafter::open(const std::string& dir, int vocab) {
     const Json j = parseJson(readFile(dir + "/config.json")), &d = j["dflash_config"];
@@ -75,7 +78,7 @@ int GlimmerDrafter::tapAfter(int layer) const {
     return -1;
 }
 
-void GlimmerDrafter::encodeContext(Cmd& c, int T, Arg at, MBuf fused, MBuf in, MBuf sums, MBuf p, MBuf ropeFreq) {
+void GlimmerDrafter::encodeContext(Cmd& c, int T, Arg at, MBuf depth, MBuf fused, MBuf in, MBuf sums, MBuf p, MBuf ropeFreq) {
     ops.run(c, w.fc, taps, tapSums, fused, kHidden, T);
     c.barrier();
     c.run(ps.norm, {fused, fused, w.hiddenNorm, w.hiddenNorm, in, sums}, {0}, T, 4);
@@ -86,7 +89,7 @@ void GlimmerDrafter::encodeContext(Cmd& c, int T, Arg at, MBuf fused, MBuf in, M
         ops.run(c, w.layers[i].v, in, sums, p.at((size_t)(i * 2 + 1) * kv * F), stride, T);
     }
     c.barrier();
-    c.run(ps.context, {p, ropeFreq, w.kn, ringK, ringV}, {at, kRing - 1}, (size_t)T * 10, 4);
+    c.run(ps.context, {p, ropeFreq, w.kn, ringK, ringV}, {at, kRing - 1, depth}, (size_t)T * 10, 4);
 }
 
 void GlimmerDrafter::encode(Cmd& c, const Shared& m) {
@@ -150,7 +153,65 @@ static void largest(const float* v, int V, int n, std::pair<float, int>* top) {
     }
 }
 
-int GlimmerDrafter::draft(int next, int* out, int k, const Dice& dice, int place, const Shared& shared) {
+/// A token that may join the tree. chance: that the reply gets there, as the draft
+/// model sees it; after: index in the pass of the token before it; depth: places
+/// after the first token of the pass.
+struct Node {
+    double chance;
+    int token, after, depth;
+    bool operator<(const Node& o) const { return chance < o.chance; }
+};
+
+int GlimmerDrafter::grow(int next, int* out, int* after, int k, const Dice& dice, int place) const {
+    typedef std::pair<float, int> Candidate;
+    Candidate found[kBlock][kCandidates];   // by depth, the first `searched`
+    int searched = 1;
+    std::vector<Node> open;                 // a heap
+    auto row = [](MBuf table, int token, float* to) { bf16ToF32((const uint16_t*)table.host() + (size_t)token * kRank, to, kRank); };
+    // Adds the likeliest tokens to follow `n`, which is number `index` in the pass.
+    auto follow = [&](const Node& n, int index) {
+        const int depth = n.depth + 1;
+        if (depth == kBlock) return;
+        for (; searched <= depth; searched++)
+            largest((const float*)s.logits.host() + (size_t)searched * nVocab, nVocab, kCandidates, found[searched]);
+        Candidate top[kCandidates];
+        std::copy_n(found[depth], kCandidates, top);
+        const float* rank = (const float*)s.rank.host() + depth * kRank;
+        float before[kRank], behind[kRank];
+        row(w.before, n.token, before);
+        for (int r = 0; r < kRank; r++) before[r] *= rank[r];
+        for (auto& [score, token] : top) {
+            row(w.after, token, behind);
+            for (int r = 0; r < kRank; r++) score += before[r] * behind[r];
+        }
+        std::sort(top, top + kCandidates, std::greater<>());
+
+        double score[kCandidates], sum = 0;
+        dice.score(top, kCandidates, place + n.depth, score);
+        const double best = *std::max_element(score, score + kCandidates);
+        for (double& v : score) sum += v = exp(kTrust * (v - best));
+        for (int b = 0; b < (after ? kBranches : 1); b++) {
+            const int i = (int)(std::max_element(score, score + kCandidates) - score);
+            if (score[i] <= 0) break;
+            open.push_back({n.chance * score[i] / sum, top[i].second, index, depth});
+            std::push_heap(open.begin(), open.end());
+            score[i] = 0;
+        }
+    };
+    follow({1, next, 0, 0}, 0);
+    int n = 0;
+    while (n < std::min(k, kBlock - 1) && open.size()) {
+        std::pop_heap(open.begin(), open.end());
+        const Node node = open.back();
+        open.pop_back();
+        out[n] = node.token;
+        if (after) after[n] = node.after;
+        follow(node, ++n);
+    }
+    return n;
+}
+
+int GlimmerDrafter::draft(int next, int* out, int* after, int k, const Dice& dice, int place, const Shared& shared) {
     auto prepare = [&] {
         ahead = Cmd();
         ahead.begin();
@@ -168,21 +229,5 @@ int GlimmerDrafter::draft(int next, int* out, int k, const Dice& dice, int place
     prepare();
     c.waitSignal(t0 + 0.004);
 
-    k = std::min(k, kBlock - 1);
-    const float* rank = (const float*)s.rank.host();
-    auto row = [](MBuf table, int token, float* to) { bf16ToF32((const uint16_t*)table.host() + (size_t)token * kRank, to, kRank); };
-    for (int i = 0, last = next; i < k; i++) {
-        std::pair<float, int> top[kCandidates];
-        largest((const float*)s.logits.host() + (size_t)(i + 1) * nVocab, nVocab, kCandidates, top);
-        float before[kRank], after[kRank];
-        row(w.before, last, before);
-        for (int r = 0; r < kRank; r++) before[r] *= rank[(i + 1) * kRank + r];
-        for (auto& [score, token] : top) {
-            row(w.after, token, after);
-            for (int r = 0; r < kRank; r++) score += before[r] * after[r];
-        }
-        std::sort(top, top + kCandidates, std::greater<>());
-        out[i] = last = dice.pick(top, kCandidates, place + i);
-    }
-    return k;
+    return grow(next, out, after, k, dice, place);
 }

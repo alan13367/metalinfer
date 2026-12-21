@@ -64,7 +64,7 @@ int Qwen4::encodeCatchUp(Cmd& c, int next, bool logits) {
     return n;
 }
 
-int Qwen4::draft(int next, int* out, int k, const Dice&, int) {
+int Qwen4::draft(int next, int* out, int k, const Dice&, int, int*) {
     if (!speculate || mtpPos >= pos || k < 1) return 0;
     const double t0 = nowSec();
     check(next >= 0 && next < embed.M, "token id out of range");

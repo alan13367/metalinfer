@@ -34,16 +34,20 @@ GenResult generate(Model& m, SessionCache& cache, const Tokenizer& tk, const Cha
         emit(next);
         const int room = std::min(maxNew - (int)res.ids.size(), m.maxContext() - m.position());
         if (room < 1 || res.stopped) break;
-        int ids[Model::kStep] = {next};
-        const int k = drafter.propose(ids + 1, std::min(Model::kStep, room) - 1);
-        m.step(ids, 1 + k);
+        int ids[Model::kStep] = {next}, after[Model::kStep] = {}, path[Model::kStep] = {};
+        const int k = drafter.propose(ids + 1, after + 1, std::min(Model::kStep, room) - 1);
+        m.step(ids, 1 + k, m.branches() ? after : nullptr);
         int n = 1;
-        next = sampleToken(m.logits(0), V, dice, (int)res.ids.size());
-        while (n <= k && next == ids[n] && !format.ends(next) && !res.stopped) {   // a draft can be the end of the reply, too
+        for (int at = 0;;) {   // from each right token to the draft after it that is right, too
+            next = sampleToken(m.logits(at), V, dice, (int)res.ids.size());
+            if (format.ends(next) || res.stopped) break;   // a draft can be the end of the reply, too
+            int hit = at + 1;
+            while (hit <= k && !(after[hit] == at && ids[hit] == next)) hit++;
+            if (hit > k) break;
             emit(next);
-            next = sampleToken(m.logits(n++), V, dice, (int)res.ids.size());
+            path[n++] = at = hit;
         }
-        m.commit(n);
+        m.commit(n, m.branches() ? path : nullptr);
         drafter.result(n - 1);
         res.passes++;
         res.drafted += k;

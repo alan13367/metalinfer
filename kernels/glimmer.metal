@@ -91,7 +91,8 @@ kernel void gl_act(device const float* P [[buffer(0)]], device half* Out [[buffe
 // Queries, keys and values. One simdgroup per token and unit: 32 query heads,
 // then the key/value heads. Keys and values go to [position & mask][head][128].
 // Queries and keys are normalised and, with rope, rotated: dims i and i + 64 by
-// the position times Freq[i].
+// the position times Freq[i]. Depth: how far each token is from the first one. In
+// a pass that checks a tree of drafts, that is not its place in the pass.
 inline float4 gl_rotate(float4 v, float4 w, uint lane, float pos, device const float4* Freq) {
     float4 c;
     const float4 s = precise::sincos(pos * Freq[lane & 15], c);
@@ -100,14 +101,14 @@ inline float4 gl_rotate(float4 v, float4 w, uint lane, float pos, device const f
 
 kernel void gl_prep(device const float* P [[buffer(0)]], device const float4* Freq [[buffer(1)]], device half4* Q [[buffer(2)]],
                     device half4* Kc [[buffer(3)]], device half4* Vc [[buffer(4)]], constant int& pos [[buffer(5)]],
-                    constant int& rope [[buffer(6)]], constant int& mask [[buffer(7)]], TG_ARGS) {
+                    constant int& rope [[buffer(6)]], constant int& mask [[buffer(7)]], device const int* Depth [[buffer(8)]], TG_ARGS) {
     const uint idx = tgid * nsg + sgid, t = idx / 34, u = idx % 34;
     device const float4* p = (device const float4*)(P + (size_t)t * GP);
     device const float4* src = p + (u < 32 ? u * 32 : 2048 + (u - 32) * 32);
     float4 v = src[lane], w = src[lane ^ 16];
     const float inv = rsqrt(simd_sum(dot(v, v)) / 128 + 1e-5f) * (u < 32 ? 3.87f : 1.0f);
     v *= inv;
-    if (rope) v = gl_rotate(v, w * inv, lane, pos + int(t), Freq);
+    if (rope) v = gl_rotate(v, w * inv, lane, pos + Depth[t], Freq);
     if (u < 32) { Q[((size_t)t * 32 + u) * 32 + lane] = half4(v); return; }
     const size_t d = ((size_t)((pos + int(t)) & mask) * 2 + (u - 32)) * 32 + lane;
     Kc[d] = half4(v);
@@ -118,13 +119,13 @@ kernel void gl_prep(device const float* P [[buffer(0)]], device const float4* Fr
 // [5 layers][k 1024 | v 1024]; caches [layer][position & mask][8 heads][128].
 kernel void df_context(device const float4* P [[buffer(0)]], device const float4* Freq [[buffer(1)]], device const float4* Kn [[buffer(2)]],
                        device half4* Kc [[buffer(3)]], device half4* Vc [[buffer(4)]], constant int& pos [[buffer(5)]],
-                       constant int& mask [[buffer(6)]], TG_ARGS) {
+                       constant int& mask [[buffer(6)]], device const int* Depth [[buffer(7)]], TG_ARGS) {
     const uint idx = tgid * nsg + sgid, t = idx / 40, l = idx % 40 / 8, h = idx % 8;
     device const float4* p = P + (size_t)t * 2560 + l * 512 + h * 32;
     device const float4* n = Kn + l * 32;
     const float inv = rsqrt(simd_sum(dot(p[lane], p[lane])) / 128 + 1e-5f);
     const size_t d = (((size_t)l * (mask + 1) + ((pos + int(t)) & mask)) * 8 + h) * 32 + lane;
-    Kc[d] = half4(gl_rotate(p[lane] * inv * n[lane], p[lane ^ 16] * inv * n[lane ^ 16], lane, pos + int(t), Freq));
+    Kc[d] = half4(gl_rotate(p[lane] * inv * n[lane], p[lane ^ 16] * inv * n[lane ^ 16], lane, pos + Depth[t], Freq));
     Vc[d] = half4(p[256 + lane]);
 }
 
@@ -156,15 +157,20 @@ inline simdgroup_float8x8 widen(simdgroup_half8x8 h) {
 // simdgroups take turns at the key blocks. KH: key/value heads.
 //   KH 2: the queries of a tile are 8 heads of one token, which sees the keys up
 //         to its own, at most `window` of them (0: all). The output is gated.
+//         With TREE, the tokens of the pass are a tree: bit j of Sees[t] says
+//         whether token t sees token j, and Depth is as in gl_prep.
 //   KH 8: the queries are 4 heads of 2 tokens of a drafted block. All tokens see
 //         the window before the block, and the whole block.
-template <int KH, int RQ, int NS>
+template <int KH, int RQ, int NS, bool TREE>
 kernel void gl_attn(device const half* Q [[buffer(0)]], device const half* Kc [[buffer(1)]], device const half* Vc [[buffer(2)]],
                     device const float* P [[buffer(3)]], device half* Out [[buffer(4)]], device float* Sums [[buffer(5)]],
-                    constant int& pos [[buffer(6)]], constant int& window [[buffer(7)]], constant int& mask [[buffer(8)]], TG_ARGS) {
+                    constant int& pos [[buffer(6)]], constant int& window [[buffer(7)]], constant int& mask [[buffer(8)]],
+                    device const int* Depth [[buffer(9)]], device const uint* Sees [[buffer(10)]], TG_ARGS) {
     constexpr int R = RQ * 8;
     const int row0 = int(tgid) * R, kvh = KH == 2 ? row0 % 32 / 16 : row0 / (DB * 4), t = KH == 2 ? row0 / 32 : 0;
-    const int n = KH == 2 ? pos + t + 1 : pos + DB, lo = window ? max(0, KH == 2 ? n - window : pos - window) : 0;
+    const int n = KH == 2 ? pos + t + 1 : pos + DB, end = TREE ? pos + Depth[t] + 1 : n;
+    const int lo = window ? max(0, KH == 2 ? end - window : pos - window) : 0;
+    const uint sees = TREE ? Sees[t] : 0;
     const int2 f = frag(lane);
     device const half* q = Q + (size_t)row0 * 128;
     simdgroup_float8x8 o[RQ][16];
@@ -184,9 +190,11 @@ kernel void gl_attn(device const half* Q [[buffer(0)]], device const half* Kc [[
             }
         }
         const int2 key = b * 8 + f.y + int2(0, 1);
+        bool2 seen = key >= lo && key < n;
+        if (TREE) seen = seen && (key < pos || ((uint2(sees) >> uint2(max(key - pos, 0))) & 1u) != 0u);
         UNROLL for (int i = 0; i < RQ; ++i) {
             thread float2& z = reinterpret_cast<thread float2&>(s[i]);
-            z = select(float2(0), exp(z * 0.08838834764831845f), key >= lo && key < n);   // 1/sqrt(128)
+            z = select(float2(0), exp(z * 0.08838834764831845f), seen);   // 1/sqrt(128)
             l[i] += z.x + z.y;
         }
         UNROLL for (int d = 0; d < 16; ++d) {
@@ -216,9 +224,9 @@ kernel void gl_attn(device const half* Q [[buffer(0)]], device const half* Kc [[
         put_input(Out + (size_t)token * 4096, Sums + (size_t)token * 64, head * 128, v, lane);
     }
 }
-INST("gl_attn_step", gl_attn<2, 1, 4>)
-INST("gl_attn_many", gl_attn<2, 2, 1>)
-INST("df_attn", gl_attn<8, 1, 4>)
+INST("gl_attn_step", gl_attn<2, 1, 4, true>)
+INST("gl_attn_many", gl_attn<2, 2, 1, false>)
+INST("df_attn", gl_attn<8, 1, 4, false>)
 
 // Keeps the stream after one of the 5 layers the draft model looks at. 13
 // threadgroups of 4 simdgroups per token.

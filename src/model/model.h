@@ -89,14 +89,22 @@ public:
     /// False if a hook stopped it; position() then says how far it got. `images`
     /// are those of the whole sequence, whose placeholders are among the ids.
     virtual bool prefill(const int* ids, int n, const PrefillHooks* hooks = nullptr, const std::vector<ImageSpan>& images = {}) = 0;
-    /// Appends T <= kStep tokens, logits for all of them. Then commit()
-    /// keeps the first `accepted` ones and takes the rest back.
-    virtual void step(const int* ids, int T) = 0;
-    virtual void commit(int accepted) = 0;
+    /// Whether the tokens of a pass may form a tree, so that a place can have
+    /// more than one draft.
+    virtual bool branches() const { return false; }
+    /// Appends T <= kStep tokens, logits for all of them. Each follows the one
+    /// before it or, in a model that branches, the one with the index after[t] < t.
+    /// Then commit() keeps `accepted` of them and takes the rest back: the first
+    /// ones, or those with the indices in `path`, which begins with 0 and in which
+    /// each follows the one before it.
+    virtual void step(const int* ids, int T, const int* after = nullptr) = 0;
+    virtual void commit(int accepted, const int* path = nullptr) = 0;
     /// Proposes up to k tokens to follow `next`, the token sampled from the
     /// current logits. Returns how many were written. The reply's tokens are picked
-    /// with `dice`, and the first draft is number `place`.
-    virtual int draft(int next, int* out, int k, const Dice& dice = {.params = {.greedy = true}}, int place = 0) = 0;
+    /// with `dice`, and the first draft is number `place`. With `after`, a model that
+    /// branches may propose a tree, for a pass that begins with `next`: after[i] is the
+    /// index in that pass of the token that out[i] follows.
+    virtual int draft(int next, int* out, int k, const Dice& dice = {.params = {.greedy = true}}, int place = 0, int* after = nullptr) = 0;
     virtual DraftCosts costs() const = 0;
     /// Logits after the last prefill, or after token t of the last step().
     virtual float* logits(int t = 0) const = 0;

@@ -166,8 +166,8 @@ void Qwen4::encodeSettle(Cmd& c) {
     replays = 0;
 }
 
-void Qwen4::step(const int* ids, int T) {
-    check(T >= 1 && T <= kStep && pos + T <= maxSeq + kStep, "bad step");
+void Qwen4::step(const int* ids, int T, const int* after) {
+    check(!after && T >= 1 && T <= kStep && pos + T <= maxSeq + kStep, "bad step");
     ensure(pos + 3 * kStep);   // this pass, and the next one with its drafts
     if (speculate && pos + T - mtpPos > kHidden) flushMtp(ids[0]);
     seq->cut(pos);
@@ -201,8 +201,8 @@ void Qwen4::step(const int* ids, int T) {
     stepT = T;
 }
 
-void Qwen4::commit(int accepted) {
-    check(accepted >= 1 && accepted <= stepT, "bad accept count");
+void Qwen4::commit(int accepted, const int* path) {
+    check(!path && accepted >= 1 && accepted <= stepT, "bad accept count");
     replays = accepted;
     replaySlot ^= 1;
     pos += accepted;

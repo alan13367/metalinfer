@@ -1,6 +1,8 @@
 #include "engine/sampler.h"
 #include "base/simd.h"
 #include "expect.h"
+#include <algorithm>
+#include <cmath>
 #include <map>
 #include <vector>
 
@@ -39,5 +41,21 @@ int main() {
     }
     EXPECT_EQ(same > 19000, true);
     EXPECT_EQ(again < 11000, true);
+
+    // score() ranks what pick() chooses from, also with top-p and greedy.
+    const std::pair<float, int> top[] = {{3.0f, 700}, {2.0f, 5}, {1.0f, 900}, {0.5f, 64}};
+    int agree = 0, excluded = 0;
+    for (int i = 0; i < 2000; i++) {
+        const Dice dice{{.temperature = 0.8f, .topK = 20, .topP = 0.9f}, 3};
+        double scores[4];
+        dice.score(top, 4, i, scores);
+        agree += top[std::max_element(scores, scores + 4) - scores].second == dice.pick(top, 4, i);
+        excluded += scores[3] == -INFINITY;
+    }
+    EXPECT_EQ(agree, 2000);
+    EXPECT_EQ(excluded, 2000);   // the first three have 96% of the chances
+    double scores[4];
+    Dice{{.greedy = true}, 3}.score(top, 4, 0, scores);
+    EXPECT_EQ(scores[0] > scores[1] && scores[2] > scores[3], true);
     return finish("sampler");
 }

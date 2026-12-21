@@ -1,5 +1,5 @@
 // Passes of every width must give the logits of single-token passes, also after
-// taking tokens back, with and without sparse attention.
+// taking tokens back or checking a tree, with and without sparse attention.
 //
 //   build/tests/passes <model-dir>
 #include "cli/session.h"
@@ -55,6 +55,34 @@ int main(int argc, char** argv) {
             }
             const double mean = sum / n / (V / 7);
             printf("context %4d, width %d%s: mean difference %.4f, worst %.2f\n", context, width, takeBack ? ", taking back" : "             ", mean, worst);
+            EXPECT_EQ(mean < 0.15, true);
+        }
+        // The right tokens among wrong ones that branch off anywhere, also from each other.
+        for (int width = 3; m.branches() && width <= Model::kStep; width++) {
+            m.restore(start, context);
+            double sum = 0, worst = 0;
+            int n = 0;
+            for (int i = 0; i + width <= N;) {
+                std::vector<int> pass = {ids[context + i]}, after = {0}, path = {0};
+                for (int t = 1; t < width; t++) {
+                    const bool right = random(0, 2) > 0;
+                    after.push_back(right ? path.back() : random(0, t - 1));
+                    pass.push_back(right ? ids[context + i + path.size()] : random(0, 50000));
+                    if (right) path.push_back(t);
+                }
+                m.step(pass.data(), width, after.data());
+                for (size_t t = 0; t < path.size(); t++, n++)
+                    for (int v = 0; v < V; v += 7) {
+                        const double d = fabs(m.logits(path[t])[v] - single[(size_t)(i + t) * V + v]);
+                        sum += d;
+                        worst = std::max(worst, d);
+                    }
+                m.commit((int)path.size(), path.data());
+                i += (int)path.size();
+                EXPECT_EQ(m.history().size() == size_t(context + i) && std::equal(m.history().begin(), m.history().end(), ids.begin()), true);
+            }
+            const double mean = sum / n / (V / 7);
+            printf("context %4d, width %d, a tree     : mean difference %.4f, worst %.2f\n", context, width, mean, worst);
             EXPECT_EQ(mean < 0.15, true);
         }
     }

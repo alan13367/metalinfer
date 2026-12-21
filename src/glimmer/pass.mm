@@ -6,7 +6,7 @@
 
 using namespace glimmer;
 
-void Glimmer::encodeLayer(Cmd& c, int li, int T, Arg at) {
+void Glimmer::encodeLayer(Cmd& c, int li, int T, Arg at, bool cacheOnly) {
     const Layer& L = layers[li];
     // Adds the output of the layer before, whose MLP wrote it to s.br.
     const MBuf before = li ? layers[li - 1].postMlp : L.preAttn;
@@ -14,18 +14,20 @@ void Glimmer::encodeLayer(Cmd& c, int li, int T, Arg at) {
     c.barrier();
     const int tap = speculate ? drafter.tapAfter(li - 1) : -1;
     if (tap >= 0) c.run(ps.tap, {s.x, drafter.taps, drafter.tapSums}, {tap}, (size_t)T * 13, 4);
-    ops.run(c, L.q, s.in, s.inSums, s.p, kProj, T);
-    ops.run(c, L.gate, s.in, s.inSums, s.p.at(kQ * F), kProj, T);
+    if (!cacheOnly) {   // else the queries are leftovers, which nobody reads
+        ops.run(c, L.q, s.in, s.inSums, s.p, kProj, T);
+        ops.run(c, L.gate, s.in, s.inSums, s.p.at(kQ * F), kProj, T);
+    }
     ops.run(c, L.k, s.in, s.inSums, s.p.at(2 * kQ * F), kProj, T);
     ops.run(c, L.v, s.in, s.inSums, s.p.at((size_t)(2 * kQ + kKV * kHeadDim) * F), kProj, T);
     c.barrier();
-    const bool all = full[li];
+    const bool all = full[li], many = T > kStep;
     const int mask = all ? 0x7fffffff : kRing - 1;
     const MBuf k = all ? seq->k[li] : ringK[li], v = all ? seq->v[li] : ringV[li];
-    c.run(ps.prep, {s.p, ropeFreq, s.q, k, v}, {at, !all, mask}, (size_t)T * 17, 2);
+    c.run(ps.prep, {s.p, ropeFreq, s.q, k, v}, {at, !all, mask, many ? s.line : s.depth}, (size_t)T * 17, 2);
     c.barrier();
-    const bool many = T > kStep;
-    c.run(many ? ps.attnMany : ps.attnStep, {s.q, k, v, s.p, s.y, s.ySums}, {at, all ? 0 : kWindow, mask}, (size_t)T * (many ? 2 : 4), many ? 1 : 4);
+    if (cacheOnly) return;
+    c.run(many ? ps.attnMany : ps.attnStep, {s.q, k, v, s.p, s.y, s.ySums}, {at, all ? 0 : kWindow, mask, s.depth, s.sees}, (size_t)T * (many ? 2 : 4), many ? 1 : 4);
     c.barrier();
     ops.run(c, L.o, s.y, s.ySums, s.br, kHidden, T);
     c.barrier();
@@ -51,7 +53,7 @@ void Glimmer::encodePass(Cmd& c, MBuf ids, int T, Arg at, int wanted, const std:
     }
     c.barrier();
     for (size_t li = 0; li < layers.size(); li++) {
-        encodeLayer(c, (int)li, T, at);
+        encodeLayer(c, (int)li, T, at, !wanted && li + 1 == layers.size());
         // Long passes run for seconds: in pieces, the screen gets its turn.
         if (T > kStep && li % 4 == 3 && !c.only) c.split();
     }
@@ -65,7 +67,7 @@ void Glimmer::encodePass(Cmd& c, MBuf ids, int T, Arg at, int wanted, const std:
         c.threads(ps.limit, nVocab / 4, wanted, 256);
         c.barrier();
     }
-    if (speculate) drafter.encodeContext(c, T, at, s.br, s.in, s.inSums, s.p, ropeFreq);
+    if (speculate) drafter.encodeContext(c, T, at, T > kStep ? s.line : s.depth, s.br, s.in, s.inSums, s.p, ropeFreq);
 }
 
 bool Glimmer::look(const std::vector<ImageSpan>& images, int end, const PrefillHooks* hooks) {
@@ -88,6 +90,7 @@ bool Glimmer::prefill(const int* ids, int n, const PrefillHooks* hooks, const st
     ensure(end + 3 * kStep);
     seq->cut(pos);
     seq->append(ids, n, images);
+    setTree(nullptr);   // the last chunk may be as short as a step
     bool done = true;
     for (bool ok = true; pos < end && ok;) @autoreleasepool {
         const int e = std::min(pos + kChunk, end), T = e - pos;
@@ -118,13 +121,31 @@ bool Glimmer::prefill(const int* ids, int n, const PrefillHooks* hooks, const st
     return done;
 }
 
-void Glimmer::step(const int* ids, int T) {
+void Glimmer::setTree(const int* after) {
+    int* depth = (int*)s.depth.host();
+    uint32_t* sees = (uint32_t*)s.sees.host();
+    depth[0] = 0;
+    sees[0] = 1;
+    for (int t = 1; t < kStep; t++) {
+        const int from = after ? after[t] : t - 1;
+        depth[t] = depth[from] + 1;
+        sees[t] = sees[from] | 1u << t;
+    }
+}
+
+void Glimmer::step(const int* ids, int T, const int* after) {
     check(T >= 1 && T <= kStep && pos + T <= maxSeq + kStep, "bad step");
     ensure(pos + 3 * kStep);
     seq->cut(pos);
     seq->append(ids, T);
     memcpy(s.stepIds.host(), ids, T * sizeof(int));
     setPos();
+    int from[kStep];
+    for (int t = 0; t < kStep; t++) {
+        from[t] = after && t < T ? after[t] : t - 1;
+        check(t == 0 || (from[t] >= 0 && from[t] < t), "bad tree of drafts");
+    }
+    setTree(from);
     // The next pass of the same width is encoded while the GPU is busy.
     Ahead& a = ahead[T];
     auto encode = [&] {
@@ -150,18 +171,23 @@ void Glimmer::step(const int* ids, int T) {
     stepT = T;
 }
 
-void Glimmer::commit(int accepted) {
+void Glimmer::commit(int accepted, const int* path) {
     check(accepted >= 1 && accepted <= stepT, "bad accept count");
+    // Upwards, so that nothing is overwritten that still has to move.
+    for (int i = 0; path && i < accepted; i++) {
+        check(path[i] < stepT && (i ? path[i] > path[i - 1] : path[i] == 0), "bad path of drafts");
+        if (path[i] != i) moveState(pos + path[i], pos + i);
+    }
     pos += accepted;
     seq->cut(pos);
     stepT = 0;
 }
 
-int Glimmer::draft(int next, int* out, int k, const Dice& dice, int place) {
+int Glimmer::draft(int next, int* out, int k, const Dice& dice, int place, int* after) {
     if (!speculate || k < 1) return 0;
     const double t0 = nowSec();
     setPos();
-    k = drafter.draft(next, out, k, dice, place, {embed, lmHead, s.x, s.in, s.inSums, s.p, s.act, s.actSums, s.q, s.y, s.ySums, s.br, ropeFreq, s.par});
+    k = drafter.draft(next, out, after, k, dice, place, {embed, lmHead, s.x, s.in, s.inSums, s.p, s.act, s.actSums, s.q, s.y, s.ySums, s.br, ropeFreq, s.par});
     times.draft += nowSec() - t0;
     return k;
 }
@@ -172,6 +198,7 @@ void Glimmer::profile(int T, int ctx) {
     int* ids = (int*)s.ids.host();
     for (int i = 0; i < T; i++) ids[i] = (11751 + i * 7919) % 200000;
     pos = ctx;
+    setTree(nullptr);
     auto timeOf = [&](Pipe only) {
         double best = 1e9;
         for (int r = 0; r < (T > kStep ? 2 : 6); r++) {
@@ -202,6 +229,6 @@ void Glimmer::profile(int T, int ctx) {
     printf("  sum %.3f ms, whole pass %.3f ms\n", sum, timeOf(nil));
     if (!speculate) return;
     int out[kStep];
-    for (int i = 0; i < 4; i++) { times.draft = 0; draft(ids[0], out, kStep - 1, {.params = {.greedy = true}}, 0); }
+    for (int i = 0; i < 4; i++) { times.draft = 0; draft(ids[0], out, kStep - 1, {.params = {.greedy = true}}, 0, nullptr); }
     printf("  draft %.3f ms\n", times.draft * 1e3);
 }

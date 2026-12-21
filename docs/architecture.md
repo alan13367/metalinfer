@@ -102,9 +102,13 @@ The same kernel serves both paths, with different tiles: 64 rows by 32 tokens fo
 
 **Time.** A pass reads 15.8 GB, so one token takes 49 ms. Up to 8 tokens take 54 ms, and about 62 once the GPU has been busy for a while. That is why drafts always fill a pass.
 
-**Drafts** come from DFlash-2, a model of 5 layers. Unlike an MTP head it guesses a whole block at once: the last token and 7 masks go in, with the streams that the large model left after 5 of its layers as context, and 16 candidates come out for each place. A small table of which token follows which then picks one per place, on the CPU. A block takes 9 ms.
+**Drafts** come from DFlash-2, a model of 5 layers. Unlike an MTP head it guesses a whole block at once: the last token and 7 masks go in, with the streams that the large model left after 5 of its layers as context, and 16 candidates come out for each place. A small table of which token follows which then scores them, on the CPU. A block takes 8 to 9 ms.
 
-**Sampling.** A draft of the likeliest tokens would often miss at temperature 1, where the model itself picks others. So both pick with the same `Dice`: the random part of the choice depends only on the seed, the place in the reply and the token (the Gumbel-max trick). Where the two distributions are alike, so are the tokens. What is emitted is still the model's own choice, with the same chances as without drafts.
+**A tree of drafts.** After the first wrong draft of a chain, the rest of the pass is wasted. So the 7 drafts are a tree: `GlimmerDrafter::grow` adds the token that is likeliest to be reached until 7 are together, which is a second choice where the draft model is unsure, and a longer chain where it is sure. The pass takes no longer than for a chain. For each token `gl_prep` gets its depth, which is its position, and `gl_attn` a mask of the tokens before it in its branch. In the caches a token is still stored by its place in the pass, so `commit` moves the accepted ones together if they are not the first. Only models whose `branches()` is true get trees; Qwen4's recurrent layers need a chain.
+
+**Sampling.** A draft of the likeliest tokens would often miss at temperature 1, where the model itself picks others. So both use the same `Dice`: the random part of the choice depends only on the seed, the place in the reply and the token (the Gumbel-max trick). Where the two distributions are alike, so are the tokens. The tree ranks its candidates with that noise included. What is emitted is still the model's own choice, with the same chances as without drafts.
+
+**Prompts.** In all chunks but the last, the last layer only computes its keys and values, since nothing reads the rest.
 
 **State.** The layers with a window, and the draft model, keep the last 4,096 positions in rings that belong to the model; a snapshot copies the 2,048 that can still be seen, 124 MB with the draft model. The other 13 layers keep 13 KB per token in the sequence, in fp16. A chunk is shorter than the part of the ring that nobody sees, so snapshots can be taken anywhere in it afterwards, and chunks need not end at the marks.
 

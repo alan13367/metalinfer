@@ -16,8 +16,9 @@ public:
 
     /// A token was emitted.
     void emitted(int token) { text.push_back(token); }
-    /// Drafts up to `most` tokens to follow the last emitted one.
-    int propose(int* out, int most);
+    /// Drafts up to `most` tokens for a pass that begins with the last emitted one.
+    /// after[i] is the index in that pass of the token that out[i] follows.
+    int propose(int* out, int* after, int most);
     /// How many tokens of the last proposal turned out right.
     void result(int right);
 
