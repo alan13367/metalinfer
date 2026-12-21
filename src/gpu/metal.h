@@ -65,6 +65,16 @@ struct Metal {
     void release(const std::vector<id<MTLBuffer>>& gone, bool idle);
 };
 
+/// A buffer from allocNow() that goes at the end of the scope, also after an error.
+/// To keep it, take `b` out.
+struct Loan {
+    MBuf b;
+    explicit Loan(size_t bytes) : b(Metal::get().allocNow(bytes)) {}
+    ~Loan() { Metal::get().release(b); }
+    Loan(const Loan&) = delete;
+    Loan& operator=(const Loan&) = delete;
+};
+
 /// Compute encoder in concurrent mode: dispatches may overlap until barrier().
 struct Cmd {
     id<MTLCommandBuffer> cb = nil;

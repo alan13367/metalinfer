@@ -10,14 +10,6 @@ static constexpr int kWidth = 1536, kMlp = 8960, kMerged = 4 * kWidth, kAdapter 
 static constexpr int kPixels = 1176, kPixelsPadded = 1216, kGrid = 32, kWindowSide = 32;   // of a patch; patches
 static constexpr int kSlice = 2048;   // patches that go through the MLP at once
 
-/// A buffer for the time of one picture.
-struct Loan {
-    MBuf b;
-    explicit Loan(size_t bytes) : b(Metal::get().allocNow(bytes)) {}
-    ~Loan() { Metal::get().release(b); }
-    Loan(const Loan&) = delete;
-};
-
 void GlimmerVision::open(const std::string& dir, const Json& config) {
     const Json* v = config.find("vision_config");
     if (!v) return;   // a checkpoint without the tower

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <utility>
 
 static constexpr int kWidth = 1152, kMlp = 4304, kMlpPadded = 4352, kMerged = 4 * kWidth, kOut = 2048;
 static constexpr int kSlice = 2048;   // patches that go through the MLP at once
@@ -50,19 +51,18 @@ void Vision::look(const Image& image, const Scratch& scratch) {
     const std::vector<uint8_t> rgb = image.pixels();
     load();
 
-    Metal& mt = Metal::get();
-    MBuf input = mt.allocNow(rgb.size());
-    memcpy(input.host(), rgb.data(), rgb.size());
+    const Loan input(rgb.size());
+    memcpy(input.b.host(), rgb.data(), rgb.size());
     const int longest = 2 * std::max(image.rows, image.cols), freqs = kWidth / 16 / 4;
-    MBuf turns = mt.allocNow((size_t)longest * freqs * 2 * F);
+    const Loan turns((size_t)longest * freqs * 2 * F);
     for (int at = 0; at < longest; at++)
         for (int i = 0; i < freqs; i++) {
             const double angle = at * std::pow(10000.0, -(double)i / freqs);
-            float* t = (float*)turns.host() + (at * freqs + i) * 2;
+            float* t = (float*)turns.b.host() + (at * freqs + i) * 2;
             t[0] = (float)std::cos(angle);
             t[1] = (float)std::sin(angle);
         }
-    MBuf rows = mt.allocNow((size_t)tokens * kOut * 2);
+    Loan rows((size_t)tokens * kOut * 2);
 
     // x: the patches, y: input and output of a block's halves. The rest is
     // either the heads or the MLP.
@@ -84,13 +84,13 @@ void Vision::look(const Image& image, const Scratch& scratch) {
         c.run(layerNorm, {x, w.w, w.bias, y}, {}, (P + 7) / 8, 8);
         c.barrier();
     };
-    each(pixels, {input, z}, {image.cols}, 768, P);
+    each(pixels, {input.b, z}, {image.cols}, 768, P);
     mul(first, patch, z, y, kWidth, 1536, kWidth, P);
     each(start, {y, patch.bias, grid, x}, {image.rows, image.cols}, kWidth, P);
     for (const Block& b : blocks) {
         normalise(b.norm1);
         mul(wide, b.qkv, y, z, 3 * kWidth, kWidth, 3 * kWidth, P);
-        each(heads, {z, b.qkv.bias, turns, q, k, v}, {image.cols, padded, P}, kWidth, (P + 15) / 16 * 16);
+        each(heads, {z, b.qkv.bias, turns.b, q, k, v}, {image.cols, padded, P}, kWidth, (P + 15) / 16 * 16);
         c.bind(attention, {q, k, v, y}, {P, padded});
         c.groups2(attention, (P + 127) / 128, 16, 8);
         c.barrier();
@@ -111,11 +111,9 @@ void Vision::look(const Image& image, const Scratch& scratch) {
     mul(merge, merge1, y, z, kMerged, kMerged, kMerged, tokens);
     each(geluExact, {z, merge1.bias}, {}, kMerged, tokens);
     mul(merge, merge2, z, y, kOut, kMerged, kOut, tokens);
-    each(out, {y, merge2.bias, rows}, {}, kOut, tokens);
+    each(out, {y, merge2.bias, rows.b}, {}, kOut, tokens);
     c.wait();
-    mt.release(input);
-    mt.release(turns);
-    done.put(image, rows, (size_t)tokens * kOut * 2);
+    done.put(image, std::exchange(rows.b, MBuf()), (size_t)tokens * kOut * 2);
 }
 
 void Vision::tidy() {
