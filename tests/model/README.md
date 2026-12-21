@@ -26,6 +26,13 @@ python3 tests/model/glimmer_reference.py ~/Models/mlx-community/Muse-Glimmer-1.5
 python3 tests/model/vision_reference.py ~/Models/mlx-community/Qwen4-35B-A3B-oQ4e-mtp picture.png out
 ```
 
+The same for Muse Glimmer, which the test finds by the model's directory:
+
+```sh
+build/tests/vision ~/Models/mlx-community/Muse-Glimmer-1.5-30B-oQ4e picture.png out
+python3 tests/model/glimmer_vision_reference.py ~/Models/mlx-community/Muse-Glimmer-1.5-30B-oQ4e picture.png out
+```
+
 After changing a kernel, compare the logits with a build from before the change. The files are identical unless the arithmetic changed:
 
 ```sh

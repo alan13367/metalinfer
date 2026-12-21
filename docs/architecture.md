@@ -78,7 +78,7 @@ Three choices were made for accuracy. The weights are fp16, because 8 bits per v
 
 ## Images
 
-An image becomes a grid of tokens of 32x32 pixels. In the prompt they are placeholders, all the same token. `Qwen4Format` puts in as many as the image needs and notes where they are (`ImageSpan`). It knows that from the size in the file's header.
+An image becomes a grid of tokens of 32x32 pixels, or 28x28 for Muse Glimmer: the grid and the resize filter of a family are in its `ImageStyle`. In the prompt they are placeholders, all the same token. `Qwen4Format` puts in as many as the image needs and notes where they are (`ImageSpan`). It knows that from the size in the file's header.
 
 `Vision::look` turns the pixels into one embedding per token: 27 transformer blocks over patches of 16x16 pixels, then a merger that joins 2x2 of them. It runs on the GPU before the prefill, in fp32 except for the queries, keys and values, and borrows its buffers. Its weights, 0.9 GB, are read when a prompt brings a new image, which takes less than 0.1 s from the page cache, and are freed after it. Up to 128 MB of embeddings are kept, in case a conversation has to be read again. In prefill, `pf_image` writes them over those of the placeholders.
 
@@ -107,6 +107,8 @@ The same kernel serves both paths, with different tiles: 64 rows by 32 tokens fo
 **Sampling.** A draft of the likeliest tokens would often miss at temperature 1, where the model itself picks others. So both pick with the same `Dice`: the random part of the choice depends only on the seed, the place in the reply and the token (the Gumbel-max trick). Where the two distributions are alike, so are the tokens. What is emitted is still the model's own choice, with the same chances as without drafts.
 
 **State.** The layers with a window, and the draft model, keep the last 4,096 positions in rings that belong to the model; a snapshot copies the 2,048 that can still be seen, 124 MB with the draft model. The other 13 layers keep 13 KB per token in the sequence, in fp16. A chunk is shorter than the part of the ring that nobody sees, so snapshots can be taken anywhere in it afterwards, and chunks need not end at the marks.
+
+**Pictures.** The checkpoint's vision tower turns a picture into one embedding per token, and a token covers 28x28 pixels: patches of 14x14, four of them merged, with the layers marked `full_attention` seeing the whole picture and the others a window of 32x32 patches. It runs on the GPU alone before the prefill, in fp32 except for the queries, keys and values. Its weights, 3.8 GB, are read when a prompt brings a new picture and freed after it, as in Qwen4. `GlimmerVision` checks the tower against `config.json`, and `encodePass` writes the embeddings over the placeholders.
 
 **The Neural Engine** is not used. It was fast enough in a test, 7 to 9 TFLOPS, but Core ML only keeps matrices there that have one scale per row. This checkpoint has one per 64 values, and in that format the product ran on the CPU. Copies in fp16 would take 5.4 GB for every tenth of the model, and in int8, with less accuracy, half of that.
 

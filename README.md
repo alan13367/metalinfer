@@ -5,10 +5,10 @@ A small, fast inference engine for large language models on Apple Silicon, writt
 | | Model | Format |
 |---|---|---|
 | **Qwen4-35B-A3B** | [`mlx-community/Qwen4-35B-A3B-oQ4e-mtp`](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ4e-mtp) and finetunes in the same quantisation, such as `mlx-community/Swift-Qwen4-35B-A3B-oQ4e-mtp` | oQ4e |
-| **Muse Glimmer 1.5 30B** | `mlx-community/Muse-Glimmer-1.5-30B-oQ4e`; text only so far | 4 to 6 bits per matrix, in groups of 64 |
+| **Muse Glimmer 1.5 30B** | `mlx-community/Muse-Glimmer-1.5-30B-oQ4e` | 4 to 6 bits per matrix, in groups of 64 |
 
 - No Python and no dependencies beyond macOS. It reads the MLX-format weights directly but does not use the MLX library.
-- OpenAI-compatible server with streaming, tool calls and reasoning, plus a terminal chat. Qwen4 also takes images.
+- OpenAI-compatible server with streaming, tool calls and reasoning, plus a terminal chat. Both models take images.
 - Prompts for Qwen4 are processed by the GPU and the Neural Engine together, 1.3 to 1.6 times as fast as by the GPU alone.
 - Conversations stay cached, so each turn only processes the tokens that are new.
 - Speculative decoding from two sources: a draft head or draft model, and repetitions of the context, which make edits to existing code fast. Drafts never change what the model would have said.
@@ -18,7 +18,7 @@ The kernels are specialised for the shapes of these models, so other sizes of th
 
 ## Requirements
 
-- An Apple Silicon Mac with 36 GB of memory or more. With Qwen4 and a full context the engine was measured at 27 GB, which leaves little for other apps on a 36 GB Mac. `--no-ane` turns the Neural Engine off, which was measured at 2 GB less. While it looks at a new image, the engine needs about 1.5 GB more.
+- An Apple Silicon Mac with 36 GB of memory or more. With Qwen4 and a full context the engine was measured at 27 GB, which leaves little for other apps on a 36 GB Mac. `--no-ane` turns the Neural Engine off, which was measured at 2 GB less. While it looks at a new image the engine needs more: about 1.5 GB for Qwen4, and about 4 GB for Muse Glimmer, whose vision tower has weights of 3.8 GB.
 - macOS 15 or later, and the Xcode command line tools.
 - Disk space for the model, preferably on the internal SSD: 33 GB for Qwen4, 22 GB for Muse Glimmer with its draft model.
 
@@ -70,7 +70,7 @@ For any other client, the API is at `http://localhost:8080/v1`; it accepts any m
 
 ## Images
 
-With Qwen4 only. The coding agents above can pass images to the model, such as screenshots. In the terminal:
+Both models look at pictures. The coding agents above can pass images to the model, such as screenshots. In the terminal:
 
 ```sh
 metalinfer gen "What is wrong in this dialog?" --image screenshot.png    # --image may be repeated
@@ -79,7 +79,7 @@ metalinfer chat                                                          # then:
 
 API clients send them as `image_url` parts with a `data:` URL. The server does not download images from other addresses; the model is told that one was left out. PNG, JPEG, HEIC, WebP, GIF (its first frame) and whatever else macOS can read will do.
 
-An image takes one token per 32x32 pixels. Larger ones are scaled down to 1.5 megapixels, which is about 1,500 tokens. The API's `detail` changes that limit: `low` is 0.26 megapixels (256 tokens), `high` 4.2 megapixels (4,096 tokens), which helps with small text.
+A picture becomes a grid of tokens, and each token covers a square of pixels: 32x32 for Qwen4, 28x28 for Muse Glimmer. Each model resizes the picture the way its own image processor does, with bicubic for Qwen4 and Lanczos for Muse Glimmer. Larger ones are scaled down to 1.5 megapixels, which is about 1,500 tokens for Qwen4 and about 2,000 for Muse Glimmer. The API's `detail` changes that limit: `low` is 0.26 megapixels, at most 256 tokens for Qwen4 and 334 for Muse Glimmer, and `high` 4.2 megapixels, 4,096 tokens for both, which helps with small text.
 
 ## Choose a model
 
