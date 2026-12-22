@@ -116,7 +116,7 @@ void Vision::look(const Image& image, const Scratch& scratch) {
     done.put(image, std::exchange(rows.b, MBuf()), (size_t)tokens * kOut * 2);
 }
 
-void Vision::tidy() {
+void Vision::tidy(const std::function<bool(const ImageId&)>& needed) {
     if (loaded) {
         loaded = false;
         grid = {};
@@ -124,5 +124,5 @@ void Vision::tidy() {
         blocks.clear();
         ws.release(false);
     }
-    done.trim();
+    done.trim(needed);
 }

@@ -28,17 +28,18 @@ void Glimmer::enterLane() {
     if (speculate) drafter.use(on);
     Live& l = live[on];
     if (l.par.valid()) return;
-    auto al = [](size_t bytes) { return Metal::get().allocNow(bytes); };
-    l.depth = al(kStep * sizeof(int));
-    l.sees = al(kStep * sizeof(int));
+    // Some may be there already, if the memory did not suffice the last time.
+    auto fill = [](MBuf& b, size_t bytes) { if (!b.valid()) b = Metal::get().allocNow(bytes); };
+    fill(l.depth, kStep * sizeof(int));
+    fill(l.sees, kStep * sizeof(int));
     l.ringK.resize(layers.size());
     l.ringV.resize(layers.size());
     for (size_t i = 0; i < layers.size(); i++) {
         if (full[i]) continue;
-        l.ringK[i] = al(kRing * kVec);
-        l.ringV[i] = al(kRing * kVec);
+        fill(l.ringK[i], kRing * kVec);
+        fill(l.ringV[i], kRing * kVec);
     }
-    l.par = al(sizeof(int));   // last: it says that the rest is there
+    fill(l.par, sizeof(int));   // last: it says that the rest is there
 }
 
 void Glimmer::dropAhead() {

@@ -44,7 +44,7 @@ public:
     /// call leave() when done.
     bool enter(Place& p, const std::function<bool()>& alive) {
         std::unique_lock<std::mutex> lock(mutex);
-        p.used = least();
+        p.used = beginning();
         places.push_back(&p);
         if (!turn) next();
         if (!wait(lock, p, alive, true)) {
@@ -71,13 +71,13 @@ public:
         const double now = nowSec();
         if (places.size() < 2 || now - p.since < slice) return false;
         const Place* other = best(&p);
-        return other && other->used + slice <= p.used + now - p.since;
+        return other && (!other->begun || other->used + slice <= p.used + now - p.since);
     }
     /// Gives the turn away and waits for the next one, also when `alive` returned
     /// false in between. It returns false then.
     bool pass(Place& p, const std::function<bool()>& alive) {
         std::unique_lock<std::mutex> lock(mutex);
-        p.used += nowSec() - p.since;
+        count(p);
         next();
         return wait(lock, p, alive, false);
     }
@@ -99,7 +99,7 @@ public:
     /// ends with the next call of share() or leave(). False as in pass().
     bool share(Place& p, SharedStep& step, const std::function<void(const std::vector<SharedStep*>&)>& run, const std::function<bool()>& alive) {
         std::unique_lock<std::mutex> lock(mutex);
-        p.used += nowSec() - p.since;
+        count(p);
         p.fresh = false;
         p.step = &step;
         next();
@@ -133,11 +133,21 @@ private:
     std::vector<Place*> places;   // in order of arrival
     Place* turn = nullptr;
 
-    /// The least time that a request under way has had.
-    double least() const {
-        double t = -1;
-        for (const Place* p : places) if (p->begun && (t < 0 || p->used < t)) t = p->used;
-        return std::max(t, 0.0);
+    /// Adds the turn that p has to its time.
+    static void count(Place& p) {
+        const double now = nowSec();
+        p.used += now - std::exchange(p.since, now);
+    }
+    /// The time that a new request starts with: a slice less than the least that one
+    /// under way has had. So it goes next, but does not catch up on more.
+    double beginning() const {
+        double least = -1;
+        for (const Place* p : places) {
+            if (!p->begun) continue;
+            const double t = p->used + (p == turn ? nowSec() - p->since : 0);
+            if (least < 0 || t < least) least = t;
+        }
+        return std::max(least - slice, 0.0);
     }
     /// Who should be next, apart from `except`.
     Place* best(const Place* except) {
@@ -157,7 +167,7 @@ private:
                 full |= e == Entry::kFull;
                 if (e != Entry::kNow) continue;
                 // It must not catch up on the time it waited for its entry.
-                if (!std::exchange(p->invited, true)) p->used = std::max(p->used, least());
+                if (!std::exchange(p->invited, true)) p->used = std::max(p->used, beginning());
             }
             if (!found || p->used < found->used) found = p;
         }
@@ -176,7 +186,8 @@ private:
     bool wait(std::unique_lock<std::mutex>& lock, Place& p, const std::function<bool()>& alive, bool leave) {
         bool ok = true;
         while (turn != &p) {
-            if (changed.wait_for(lock, std::chrono::seconds(2)) == std::cv_status::no_timeout || !ok) continue;
+            // Two seconds in all, not since the last change: shared passes bring many a second.
+            if (changed.wait_for(lock, std::chrono::seconds(2), [&] { return turn == &p; }) || !ok) continue;
             lock.unlock();
             ok = alive();
             lock.lock();

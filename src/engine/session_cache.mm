@@ -42,12 +42,29 @@ int SessionCache::resumable(const Session& s, int limit) const {
     return at;
 }
 
+SessionCache::Match SessionCache::match(const std::vector<int>& prompt, const std::vector<ImageSpan>& images) const {
+    const int N = (int)prompt.size();
+    Match r;
+    for (auto& s : sessions) {
+        // At least the last token must run to produce logits.
+        const int at = resumable(*s, std::min(common(s->seq, prompt, images), N - 1));
+        if (at > r.from || (at && at == r.from && s->used > r.best->used)) { r.best = s.get(); r.from = at; }
+    }
+    // Continuing in place drops everything after `from`. If that would lose
+    // much of another conversation, or one that is under way, branch off a copy instead.
+    if (const Session* s = r.best)
+        r.copy = s->busy || (r.from < s->prompt - 1 && s->size() - r.from > 1024 && s->seq.cap + N <= m.maxContext() + limits.spareTokens);
+    return r;
+}
+
 SessionCache::Entry SessionCache::entry(const std::vector<int>& prompt, const std::vector<ImageSpan>& images) const {
     const int last = (int)prompt.size() - 1;
+    const Match to = match(prompt, images);
     size_t room = prompt.size();
-    int busy = 0, have = 0;
+    // The one it goes on from stays, too, or its cache is used as it is.
+    if (to.best && !to.best->busy) room = to.copy ? room + to.best->seq.cap : std::max(room, (size_t)to.best->seq.cap);
+    int busy = 0;
     for (auto& s : sessions) {
-        have = std::max(have, resumable(*s, std::min(common(s->seq, prompt, images), last)));
         if (!s->busy) continue;
         busy++;
         room += std::max((size_t)s->seq.cap, s->goal.history.size());
@@ -57,9 +74,7 @@ SessionCache::Entry SessionCache::entry(const std::vector<int>& prompt, const st
     for (auto& s : sessions) {
         if (!s->busy) continue;
         const int shared = std::min(common(s->goal, prompt, images), last);
-        // In the middle of a prefill the history already has the whole prompt.
-        const int done = m.attached() == &s->seq ? m.position() : s->size();
-        for (int k : s->marks) if (k <= shared && k > done && k - have >= 512) return Entry::kLater;
+        for (int k : s->marks) if (k <= shared && k > done(*s) && k - to.from >= 512) return Entry::kLater;
     }
     return Entry::kNow;
 }
@@ -137,17 +152,10 @@ SessionCache::Start SessionCache::start(const std::vector<int>& prompt, std::vec
                                         const std::vector<ImageSpan>& images, Use* use) {
     const int N = (int)prompt.size();
     check(N > 0 && N <= m.maxContext(), "prompt too long");
-    // At least the last token must run to produce logits.
-    Session* best = nullptr;
-    int from = 0;
-    for (auto& s : sessions) {
-        const int at = resumable(*s, std::min(common(s->seq, prompt, images), N - 1));
-        if (at > from || (at && at == from && s->used > best->used)) { best = s.get(); from = at; }
-    }
-    // Continuing in place drops everything after `from`. If that would lose
-    // much of another conversation, or one that is under way, branch off a copy instead.
-    Session* s = best;
-    if (!s || s->busy || (from < s->prompt - 1 && s->size() - from > 1024 && s->seq.cap + N <= m.maxContext() + limits.spareTokens)) {
+    const Match to = match(prompt, images);
+    Session *const best = to.best, *s = best;
+    const int from = to.from;
+    if (!s || to.copy) {
         sessions.emplace_back(new Session);
         s = sessions.back().get();
     }
@@ -170,7 +178,12 @@ SessionCache::Start SessionCache::start(const std::vector<int>& prompt, std::vec
         if (from) for (auto& sn : best->snaps) if (sn.pos == from) resume = sn.blob;
         check(!from || resume, "missing snapshot");
         if (live[lane] && live[lane] != s) {
-            saveLive();
+            try {
+                saveLive();
+            } catch (...) {
+                remove(live[lane]);   // its state may be half saved, and nobody else would notice
+                throw;
+            }
             live[lane]->lane = -1;
         }
         m.attach(&s->seq);
@@ -206,12 +219,21 @@ SessionCache::Start SessionCache::start(const std::vector<int>& prompt, std::vec
         s->snaps.push_back({at, b});
         return *b;
     };
+    bool pause = false;
+    // What this prompt still needs only counts if it goes on after a pause.
+    h.needed = [&](const ImageId& id) {
+        for (auto& x : sessions) {
+            if (!x->busy || (x.get() == s && !pause)) continue;
+            for (auto& p : x->goal.pictures) if (p.end() > done(*x) && p.id == id) return true;
+        }
+        return false;
+    };
     if (progress) progress(0, N - from);
     Start r;
     r.reused = from;
     for (bool again = true; again;) {
         const int begun = m.position();
-        bool pause = false;
+        pause = false;
         h.progress = [&](int at) {
             if (progress && !progress(at - from, N - from)) return false;
             // Not while pictures are looked at: each turn has to finish a chunk.

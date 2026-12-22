@@ -116,7 +116,7 @@ bool Qwen4::prefill(const int* ids, int n, const PrefillHooks* hooks, const std:
     const int end = pos + n;
     check(n > 0 && end <= maxSeq, "sequence too long");
     // The weights of the tower go in any case, also after an error.
-    struct Tidy { Vision& v; ~Tidy() { v.tidy(); } } tidy{vision};
+    struct Tidy { Vision& v; const PrefillHooks* hooks; ~Tidy() { hooks ? v.tidy(hooks->needed) : v.tidy(); } } tidy{vision, hooks};
     // Before anything else changes, because a damaged picture ends it here. The
     // vision tower borrows buffers that hold nothing between two passes.
     for (const ImageSpan& i : images) {
@@ -178,7 +178,7 @@ bool Qwen4::prefill(const int* ids, int n, const PrefillHooks* hooks, const std:
                 start(i + 1, ends[i]);
                 c.begin();
                 encodeSettle(c);
-                encodeInputs(c, in[i % 3], T);
+                encodeInputs(c, in[i % 3], T, {{on, 0, T, pos, pos + T, {}}});
                 const bool share = T >= kMinShared && offload.ready();
                 if (share) encodeShared(c, T);
                 else for (int li = 0; li < cfg.nLayers; li++) {

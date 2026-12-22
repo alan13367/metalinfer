@@ -131,6 +131,33 @@ static void sharedTurns() {
     q.leave(longer);
 }
 
+/// The time that a request had the model alone does not count against it later.
+static void newcomer() {
+    TurnQueue q(0.02);
+    const auto yes = [] { return true; };
+    TurnQueue::Place longer;
+    q.enter(longer, yes);
+    usleep(300000);
+    std::atomic<bool> stop{false};
+    std::atomic<int> asked{0};
+    std::thread other([&] {
+        TurnQueue::Place p;
+        p.entry = [&] { asked++; return Entry::kNow; };
+        q.enter(p, yes);
+        for (const double t0 = nowSec(); !stop && nowSec() - t0 < 1; usleep(1000)) if (q.due(p)) q.pass(p, yes);
+        q.leave(p);
+    });
+    const double t0 = nowSec();
+    while (!q.due(longer) && nowSec() - t0 < 1) usleep(1000);
+    const double t1 = nowSec();
+    EXPECT_EQ(asked.load(), 1);   // it goes next, and not one chunk later
+    q.pass(longer, yes);
+    EXPECT_EQ(nowSec() - t1 < 0.15, true);
+    stop = true;
+    q.leave(longer);
+    other.join();
+}
+
 /// kLater lets the ones behind it pass, kFull does not.
 static void entries() {
     for (const Entry e : {Entry::kLater, Entry::kFull}) {
@@ -166,6 +193,7 @@ int main() {
     http();
     turns();
     sharedTurns();
+    newcomer();
     entries();
     return finish("server");
 }

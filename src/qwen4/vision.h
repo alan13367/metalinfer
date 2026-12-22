@@ -25,8 +25,8 @@ public:
     void look(const Image& image, const Scratch& scratch);
     /// One row of 2048 halves per token, of a picture that is ready.
     MBuf embeddings(const ImageId& id) { return done.get(id); }
-    /// After a prompt: frees the weights, and embeddings that are too many.
-    void tidy();
+    /// After a prefill: frees the weights, and embeddings that are too many and not `needed`.
+    void tidy(const std::function<bool(const ImageId&)>& needed = {});
 
 private:
     static constexpr int kBlocks = 27;

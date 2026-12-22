@@ -5,7 +5,6 @@
 #include <cstdlib>
 #include <ctime>
 #include <unistd.h>
-#include <utility>
 
 // The terminal's own colours, which fit light and dark themes.
 static const char *kBold = "1", *kDim = "2", *kRed = "31", *kGreen = "32", *kYellow = "33", *kBlue = "34", *kMagenta = "35", *kCyan = "36";
@@ -186,17 +185,17 @@ void Console::token(bool thinking) {
 
 Console::Progress Console::pause() {
     std::lock_guard<std::mutex> lock(mutex);
-    Progress p = std::exchange(at, {});
-    p.paused = nowSec();
-    return p;
+    at.paused = nowSec();
+    return at;   // it stays on the screen until another request replaces it
 }
 
-void Console::resume(const Progress& p) {
+void Console::resume(const Progress& p, double own) {
     std::lock_guard<std::mutex> lock(mutex);
     const bool asleep = at.phase == kNone;
     at = p;
-    at.began += nowSec() - p.paused;
-    at.firstToken += nowSec() - p.paused;
+    const double away = nowSec() - p.paused - own;
+    at.began += away;
+    at.firstToken += away;
     if (asleep) changed.notify_all();
 }
 

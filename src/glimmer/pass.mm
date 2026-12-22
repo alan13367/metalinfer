@@ -123,7 +123,8 @@ bool Glimmer::prefill(const int* ids, int n, const PrefillHooks* hooks, const st
         if (!ok) seq->cut(pos);
         done = ok;
     }
-    vision.trim();
+    if (hooks) vision.trim(hooks->needed);
+    else vision.trim();
     return done;
 }
 

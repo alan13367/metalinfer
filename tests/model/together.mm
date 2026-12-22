@@ -1,10 +1,11 @@
 // Passes that several sequences share must give each of them the logits of its
 // own single-token passes, with wrong drafts and trees, and also after one of
-// them went on alone or read more text.
+// them went on alone or read more text, or while another waits inside a picture.
 //
 //   build/tests/together <model-dir>
 #include "cli/session.h"
 #include "expect.h"
+#include "picture.h"
 #include <algorithm>
 #include <cmath>
 #include <random>
@@ -118,6 +119,44 @@ int main(int argc, char** argv) {
             const Talk& t = talks[l];
             const double mean = t.sum / t.n / (V / 7);
             printf("%d together, context %4d: %2d tokens, mean difference %.4f, worst %.2f\n", lanes, t.context, t.n, mean, t.worst);
+            EXPECT_EQ(mean < 0.15, true);
+        }
+    }
+    if (m.sees()) {   // The lane in use has stopped in the middle of a picture, and is not in the pass.
+        for (int l = 0; l < 2; l++) {
+            Talk& t = talks[l];
+            m.use(l);
+            m.restore(t.start, t.context);
+            t.done = t.n = 0;
+            t.sum = t.worst = 0;
+        }
+        const TextSide ts(o);
+        const auto picture = Image::open(testPicture(32, 32, 1), Image::kAuto, ts.format->pictures());
+        std::vector<int> ids(50, 100);
+        ids.insert(ids.end(), picture->tokens(), ts.format->placeholder());
+        ids.insert(ids.end(), 50, 100);
+        PrefillHooks stop;
+        stop.marks = {60, 70};   // where chunks of Qwen4 end; those of Glimmer have 512 tokens
+        stop.progress = [](int at) { return at == 0; };
+        m.use(2);
+        m.reset();
+        EXPECT_EQ(m.prefill(ids.data(), (int)ids.size(), &stop, {{50, picture}}), false);
+        EXPECT_EQ(m.position() > 50 && m.position() < 50 + picture->tokens(), true);
+        for (int pass = 0; pass < 3; pass++) {   // the later ones are encoded in advance
+            std::vector<Model::Part> parts;
+            for (int l = 0; l < 2; l++) parts.push_back({l, &talks[l].ids[talks[l].context + talks[l].done], 4, nullptr});
+            m.use(2);
+            m.stepAll(parts);
+            for (int i = 0; i < 8; i++) compare(talks[i / 4], i, talks[i / 4].done + i % 4);
+            for (int l = 0; l < 2; l++) {
+                m.use(l);
+                m.commit(4);
+                talks[l].done += 4;
+            }
+        }
+        for (int l = 0; l < 2; l++) {
+            const double mean = talks[l].sum / talks[l].n / (V / 7);
+            printf("next to a picture, context %4d: mean difference %.4f, worst %.2f\n", talks[l].context, mean, talks[l].worst);
             EXPECT_EQ(mean < 0.15, true);
         }
     }

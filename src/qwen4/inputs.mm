@@ -104,21 +104,25 @@ void Qwen4::readInputs(const Inputs& to, int first, int T) {
     }
 }
 
-/// Expands the inputs of the T tokens at `pos` to the residual streams s.x and
+/// Expands the inputs of the T tokens of a pass to the residual streams s.x and
 /// the n-gram embeddings s.plE.
-void Qwen4::encodeInputs(Cmd& c, const Inputs& from, int T) {
+void Qwen4::encodeInputs(Cmd& c, const Inputs& from, int T, const Spans& spans) {
     c.bind(pf.embed, {embed.w, embed.sb, from.ids, s.x}, {4});
     c.threads(pf.embed, 512, T, 256);
     c.bind(pf.rows, {from.rows, s.plE}, {});
     c.threads(pf.rows, 32, (size_t)T * 16, 256);
     c.barrier();
     // The placeholders of a picture get its embeddings. The n-gram table has
-    // seen them as tokens, so there they stay what they are.
-    for (const Sequence::Picture& p : seq->pictures) {
-        const int first = std::max(p.at, pos), last = std::min(p.end(), pos + T);
-        if (first >= last) continue;
-        c.bind(pf.image, {vision.embeddings(p.id).at((size_t)(first - p.at) * 2048 * 2), s.x.at((size_t)(first - pos) * 8192 * F)}, {});
-        c.threads(pf.image, 2048, last - first, 256);
+    // seen them as tokens, so there they stay what they are. The lane in use need
+    // not be in the pass: it may have stopped in the middle of a picture.
+    for (const Span& n : spans) {
+        const int at = posOf(n.lane);
+        for (const Sequence::Picture& p : seqOf(n.lane)->pictures) {
+            const int first = std::max(p.at, at), last = std::min(p.end(), at + n.T);
+            if (first >= last) continue;
+            c.bind(pf.image, {vision.embeddings(p.id).at((size_t)(first - p.at) * 2048 * 2), s.x.at((size_t)(n.first + first - at) * 8192 * F)}, {});
+            c.threads(pf.image, 2048, last - first, 256);
+        }
     }
     c.barrier();
 }

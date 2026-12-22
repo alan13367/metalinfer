@@ -13,6 +13,7 @@ struct PrefillHooks {
     std::vector<int> marks;                  // absolute positions worth a snapshot
     std::function<MBuf(int pos)> snapshot;   // called at marks and after chunks: where to save the state, or nothing
     std::function<bool(int pos)> progress;   // tokens done so far, also after each picture; false stops after the running chunk
+    std::function<bool(const ImageId&)> needed;   // asked at the end: whether a prompt that is not read yet has this picture
 };
 
 struct ModelOptions {
@@ -77,11 +78,15 @@ public:
     void use(int lane) {
         if (lane == on) return;
         check(lane >= 0 && lane < kLanes, "no such lane");
-        places[on] = {seq, pos};
-        on = lane;
-        seq = places[on].seq ? places[on].seq : &own[on];
-        pos = places[on].pos;
-        enterLane();
+        const int was = on;
+        change(lane);
+        try {
+            enterLane();
+        } catch (...) {   // no memory
+            change(was);
+            enterLane();
+            throw;
+        }
     }
     int lane() const { return on; }
 
@@ -147,7 +152,7 @@ protected:
     Sequence* seq = &own[0];
     int pos = 0;
     int on = 0;                 // the lane in use
-    /// The lane has changed.
+    /// The lane has changed. Takes the memory that is missing, and may throw.
     virtual void enterLane() = 0;
     /// Sequence and position of any lane.
     Sequence* seqOf(int lane) const { return lane == on ? seq : places[lane].seq; }
@@ -155,4 +160,10 @@ protected:
 
 private:
     struct Place { Sequence* seq = nullptr; int pos = 0; } places[kLanes];
+    void change(int lane) {
+        places[on] = {seq, pos};
+        on = lane;
+        seq = places[on].seq ? places[on].seq : &own[on];
+        pos = places[on].pos;
+    }
 };

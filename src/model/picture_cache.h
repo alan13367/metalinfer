@@ -1,6 +1,7 @@
 #pragma once
 #include "gpu/metal.h"
 #include "image/image.h"
+#include <functional>
 #include <vector>
 
 /// The embeddings of the last pictures. They are kept because a conversation may
@@ -12,9 +13,9 @@ public:
     MBuf get(const ImageId& id);
     /// Takes over a buffer from Metal::allocNow().
     void put(const ImageId& id, MBuf rows, size_t bytes);
-    /// Frees the ones that were not used for longest, if they are too many. Not
-    /// while a prompt still needs them.
-    void trim();
+    /// Frees the ones that were not used for longest, if they are too many, but none
+    /// that is `needed`.
+    void trim(const std::function<bool(const ImageId&)>& needed = {});
 
 private:
     static constexpr size_t kKeep = 128 << 20;   // bytes

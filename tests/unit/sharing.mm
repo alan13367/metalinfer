@@ -3,8 +3,10 @@
 // state that is mixed up or restored at the wrong place changes every later token.
 #include "engine/generate.h"
 #include "expect.h"
+#include "model/picture_cache.h"
 #include "server/turn_queue.h"
 #include <cstring>
+#include <future>
 #include <random>
 #include <thread>
 #include <unistd.h>
@@ -18,6 +20,10 @@ public:
     long restored = 0, sharedPasses = 0;
     std::atomic<int> inside{0}, clashes{0};
     long passes = 0, breakAt = 0;   // which pass fails
+    PictureCache pictures;
+    int looks = 0;                  // pictures that went through the vision tower
+    bool breakSave = false, breakLane = false;   // the next one fails
+    bool entered[kLanes] = {};
 
     FakeModel() { nVocab = kVocab; maxSeq = 20000; out.resize(kStep * kVocab); }
     static uint64_t add(uint64_t h, int id) { return (h ^ (uint64_t)(id + 1)) * 0x9E3779B97F4A7C15u ^ h >> 29; }
@@ -26,12 +32,19 @@ public:
     void load(const std::string&, const ModelOptions&) override {}
     void sleep() override {}
     void wake() override {}
-    void enterLane() override {}
+    void enterLane() override {
+        if (std::exchange(breakLane, false)) die("no memory");
+        entered[on] = true;
+    }
     void reset() override { pos = 0; h[on] = 0; seq->cut(0); }
     void attach(Sequence* to) override { if (seq != to) { seq = to; pos = 0; h[on] = 0xBAD; } }
     void ensure(int tokens) override { seq->cap = std::max(seq->cap, tokens); }
     size_t snapBytes() const override { return 16; }
-    void save(MBuf blob) override { Inside in(*this); write(blob, h[on], pos); }
+    void save(MBuf blob) override {
+        Inside in(*this);
+        if (std::exchange(breakSave, false)) { h[on] = 0xBAD; die("save failed"); }
+        write(blob, h[on], pos);
+    }
     void restore(MBuf blob, int at) override {
         Inside in(*this);
         uint64_t s[2];
@@ -45,11 +58,17 @@ public:
     bool prefill(const int* ids, int n, const PrefillHooks* hooks, const std::vector<ImageSpan>& images) override {
         Inside in(*this);
         const int end = pos + n;
+        for (const ImageSpan& i : images) {
+            if (i.end() <= pos || i.at >= end || pictures.has(*i.image)) continue;
+            pictures.put(*i.image, Metal::get().allocNow(16), (size_t)50 << 20);   // as if it was that large
+            looks++;
+        }
         ensure(end);
         seq->cut(pos);
         seq->append(ids, n, images);
         for (bool ok = true; pos < end && ok;) {
             const int e = std::min(pos + kChunk, end);
+            for (const ImageSpan& i : images) if (i.at < e && i.end() > pos) pictures.get(*i.image);   // throws if it is gone
             while (pos < e) {
                 check(seq->history[pos] != kBroken, "broken");
                 h[on] = add(h[on], seq->history[pos++]);
@@ -59,6 +78,7 @@ public:
             ok = hooks->progress(pos);
         }
         seq->cut(pos);
+        pictures.trim(hooks->needed);
         std::fill(out.begin(), out.end(), 0.f);   // replies that were not read are gone
         show(0, h[on]);
         return pos == end;
@@ -132,16 +152,20 @@ struct Bench {
     FakeModel model;
     SessionCache cache{model, {.spareTokens = 10000}};
     TurnQueue turns{0.002};
-    std::atomic<int> ended{0};
+    std::atomic<int> ended{0}, writing{0}, entries{0};
+    std::atomic<bool> linger{false};   // replies take long until another request asks to enter
+    size_t room = 0;   // the most that the caches had
 
     struct Result { GenResult g; std::string error; int place = -1; };
 
-    Result ask(const Ids& ids, const Ids& marks, int n, int leaveAfter = -1) {
+    Result ask(const Ids& ids, const Ids& marks, int n, int leaveAfter = -1, const std::vector<ImageSpan>& images = {}) {
         Prompt prompt;
         prompt.ids = ids;
         prompt.marks = marks;
+        prompt.images = images;
         TurnQueue::Place place;
         place.entry = [&] {
+            entries++;
             const auto e = cache.entry(prompt.ids, prompt.images);
             return e == SessionCache::Entry::kNow ? TurnQueue::Entry::kNow : e == SessionCache::Entry::kLater ? TurnQueue::Entry::kLater : TurnQueue::Entry::kFull;
         };
@@ -150,7 +174,12 @@ struct Bench {
         gp.maxNew = n;
         int tokens = 0;
         GenHooks on;
-        on.token = [&](int, const std::string&) { return ++tokens != leaveAfter; };
+        on.token = [&](int, const std::string&) {
+            writing += !tokens;
+            room = std::max(room, cache.room());
+            if (linger && !entries) usleep(2000);
+            return ++tokens != leaveAfter;
+        };
         on.relay.due = [&] { return turns.due(place); };
         on.relay.pass = [&] { return turns.pass(place, [] { return true; }); };
         on.relay.writers = [&] { const auto w = turns.writers(place); return std::pair(w.count, w.index); };
@@ -273,11 +302,108 @@ static void failure() {
     EXPECT_EQ(b.ask(prompts[0], {}, 50).g.ids == expected(prompts[0], 50), true);
 }
 
+/// Pictures that a prompt still needs stay while others have their turns, also if they
+/// are too many together. Afterwards only as many as fit are kept.
+static void picturesStay() {
+    Bench b;
+    std::vector<ImageSpan> images[2];
+    std::vector<ImageId> all;
+    for (int i = 0; i < 6; i++) {
+        auto image = std::make_shared<Image>();
+        image->rows = image->cols = 30;
+        image->hash = std::to_string(i);
+        images[i / 3].push_back({500 + i % 3 * 1200, image});
+        all.push_back(*image);
+    }
+    const Ids prompts[2] = {text(4500), text(4500)};
+    Bench::Result r[2];
+    std::vector<std::thread> t;
+    for (int i = 0; i < 2; i++) t.emplace_back([&, i] { r[i] = b.ask(prompts[i], {}, 20, -1, images[i]); });
+    for (auto& x : t) x.join();
+    for (int i = 0; i < 2; i++) EXPECT_EQ(r[i].g.ids == expected(prompts[i], 20), true);
+    EXPECT_EQ(b.model.looks, 6);
+    EXPECT_EQ(std::count_if(all.begin(), all.end(), [&](auto& id) { return b.model.pictures.has(id); }), 2);
+}
+
+/// A conversation whose state got lost while it was saved is read again.
+static void failedSave() {
+    Bench b;
+    const Ids first = text(300);
+    const Ids next = join(join(first, b.ask(first, {}, 100).g.ids), text(10));
+    b.model.breakSave = true;
+    EXPECT_EQ(b.ask(text(300), {}, 10).error, "save failed");
+    EXPECT_EQ(b.ask(next, {}, 50).g.ids == expected(next, 50), true);
+}
+
+/// Without memory for a lane, the model stays where it was.
+static void failedLane() {
+    FakeModel m;
+    m.breakLane = true;
+    EXPECT_THROWS(m.use(1));
+    EXPECT_EQ(m.lane(), 0);
+    EXPECT_EQ(m.entered[1], false);
+    m.use(1);
+    EXPECT_EQ(m.lane() == 1 && m.entered[1], true);
+}
+
+/// A request that branches off a long, idle conversation waits if both do not fit
+/// next to the ones under way.
+static void limit() {
+    Bench b;   // 30,000 tokens
+    const Ids system = text(1000), main = join(system, text(13000));
+    const Ids next = join(join(main, b.ask(main, {1000}, 10).g.ids), text(10));
+    b.writing = 0;
+    b.linger = true;
+    const Ids branch = join(system, text(3500));
+    Ids others[3];
+    for (Ids& o : others) o = text(4900);
+    std::vector<std::thread> t;
+    for (const Ids& o : others) t.emplace_back([&] { EXPECT_EQ(b.ask(o, {}, 300).g.ids == expected(o, 300), true); });
+    while (b.writing < 3) usleep(100);
+    b.entries = 0;
+    const auto r = b.ask(branch, {1000}, 20);
+    for (auto& x : t) x.join();
+    EXPECT_EQ(r.g.ids == expected(branch, 20), true);
+    EXPECT_EQ(r.g.cached, 1000);
+    EXPECT_EQ(b.room < 31000, true);   // replies may grow a little beyond it
+    EXPECT_EQ(b.ask(next, {}, 5).g.cached >= 13999, true);   // and the long one is still there
+}
+
+/// Whether a request that waits is asked if anyone still wants its reply, while the
+/// shared passes of another one bring a change every few milliseconds.
+static bool askedWhileOthersWrite() {
+    TurnQueue q;
+    TurnQueue::Place writer;
+    q.enter(writer, [] { return true; });
+    std::atomic<bool> left{false};
+    std::thread waiting([&] {
+        TurnQueue::Place p;
+        p.entry = [] { return TurnQueue::Entry::kFull; };
+        if (q.enter(p, [] { return false; })) q.leave(p);
+        else left = true;
+    });
+    for (const double t0 = nowSec(); !left && nowSec() - t0 < 4;) {
+        q.writers(writer);
+        SharedStep step{.part = {}, .error = {}};
+        q.share(writer, step, [](const auto&) { usleep(5000); }, [] { return true; });
+    }
+    const bool ok = left;
+    q.leave(writer);
+    waiting.join();
+    return ok;
+}
+
 int main() {
     Metal::get().dev = MTLCreateSystemDefaultDevice();   // only for its memory
+    auto asked = std::async(std::launch::async, askedWhileOthersWrite);   // takes two seconds
     shortOneFirst();
     sameInstructions();
     crowd();
     failure();
+    picturesStay();
+    failedSave();
+    failedLane();
+    limit();
+    EXPECT_EQ(asked.get(), true);
     return finish("sharing");
 }

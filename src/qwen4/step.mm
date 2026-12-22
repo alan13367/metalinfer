@@ -156,7 +156,7 @@ void Qwen4::encodeLayer(Cmd& c, int li, int T, const Spans& spans, bool write) {
 }
 
 void Qwen4::encodeStep(Cmd& c, const Inputs& from, int T, const Spans& spans, bool allLogits) {
-    encodeInputs(c, from, T);
+    encodeInputs(c, from, T, spans);
     for (int li = 0; li < cfg.nLayers; li++) encodeLayer(c, li, T, spans, li > 0);
     encodeHC(c, mixer, T, true);
     if (allLogits) encodeMul(c, kHead, lmHead, s.mxd, s.logits, T, cfg.vocab);

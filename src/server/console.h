@@ -64,9 +64,10 @@ public:
     void calling(const std::string& tool);    // it belongs to a tool call
     void finished(const RequestStats& r);
     void failed(const std::string& why);
-    /// Another request has the turn in between. The time does not count.
+    /// Others may have the turn in between. That time does not count, apart from the
+    /// `own` seconds of it that the model worked for this request, too.
     Progress pause();
-    void resume(const Progress& p);
+    void resume(const Progress& p, double own = 0);
 
     std::atomic<int> waiting{0};              // requests that do not have the turn
 

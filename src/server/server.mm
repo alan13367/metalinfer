@@ -124,7 +124,7 @@ void Server::chat(HttpConnection& c, const std::string& body) {
     on.relay.share = [&](SharedStep& step, const auto& run) {
         const Console::Progress mine = console.pause();
         const bool wanted = turns.share(place, step, run, alive);
-        console.resume(mine);
+        console.resume(mine, step.sec);
         return wanted;
     };
     console.waiting++;

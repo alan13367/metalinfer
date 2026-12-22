@@ -100,6 +100,12 @@ public:
     Entry entry(const std::vector<int>& prompt, const std::vector<ImageSpan>& images) const;
 
     size_t size() const { return sessions.size(); }
+    /// Tokens that all caches together have room for.
+    size_t room() const {
+        size_t n = 0;
+        for (auto& s : sessions) n += s->seq.cap;
+        return n;
+    }
 
 private:
     struct Snap { int pos; Blob blob; };
@@ -122,8 +128,14 @@ private:
     std::vector<Blob> blobs;
     uint64_t clock = 0;
 
+    /// How far the model got with s. In the middle of a prefill the history already
+    /// has the whole prompt.
+    int done(const Session& s) const { return m.attached() == &s.seq ? m.position() : s.size(); }
     /// The last position up to `limit` at which s can be continued, or 0.
     int resumable(const Session& s, int limit) const;
+    /// Where a prompt goes on: after `from` tokens of `best`, if any, or of a copy.
+    struct Match { Session* best = nullptr; int from = 0; bool copy = false; };
+    Match match(const std::vector<int>& prompt, const std::vector<ImageSpan>& images) const;
     /// The live state in the lane in use is about to be replaced: keep it if it is worth it.
     void saveLive();
     /// Takes a session out of its lane.

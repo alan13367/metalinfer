@@ -42,22 +42,24 @@ void Qwen4::allocState() {
 void Qwen4::enterLane() {
     Live& l = me();
     if (l.par.valid()) return;
-    auto al = [](size_t floats) { return Metal::get().allocNow(floats * F); };
-    l.hidden = al((size_t)kHidden * 8192);
-    l.in = {al(kStep + 1), Metal::get().allocNow((size_t)kStep * 16 * 80)};
+    // Some may be there already, if the memory did not suffice the last time.
+    auto fill = [](MBuf& b, size_t bytes) { if (!b.valid()) b = Metal::get().allocNow(bytes); };
+    fill(l.hidden, (size_t)kHidden * 8192 * F);
+    fill(l.in.ids, (kStep + 1) * sizeof(int));
+    fill(l.in.rows, (size_t)kStep * 16 * 80);
     for (Ngram& n : l.stepRows) n.fill(-1);
     const size_t nl = layers.size();
     l.gdnState.resize(nl); l.gdnReplay.resize(nl); l.gdnRing.resize(nl); l.idxRaw.resize(nl);
     for (size_t i = 0; i < nl; i++) {
-        if (layers[i].full) l.idxRaw[i] = al((size_t)64 * 128);
+        if (layers[i].full) fill(l.idxRaw[i], (size_t)64 * 128 * F);
         else {
-            l.gdnState[i] = al(kGdnState);
-            l.gdnReplay[i] = al((size_t)2 * kStep * 32 * 260);
-            l.gdnRing[i] = al((size_t)kConvRing * 8192);
+            fill(l.gdnState[i], kGdnState * F);
+            fill(l.gdnReplay[i], (size_t)2 * kStep * 32 * 260 * F);
+            fill(l.gdnRing[i], (size_t)kConvRing * 8192 * F);
         }
     }
-    l.pleRing = al((size_t)kPleRing * 8192);
-    l.par = al(4);   // last: it says that the rest is there
+    fill(l.pleRing, (size_t)kPleRing * 8192 * F);
+    fill(l.par, 4 * sizeof(int));   // last: it says that the rest is there
 }
 
 void Qwen4::clearState() {

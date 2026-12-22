@@ -25,8 +25,8 @@ public:
     MBuf embeddings(const ImageId& id) { return done.get(id); }
     /// Frees the weights.
     void rest();
-    /// After a prompt: frees embeddings that are too many.
-    void trim() { done.trim(); }
+    /// After a prefill: frees embeddings that are too many and not `needed`.
+    void trim(const std::function<bool(const ImageId&)>& needed = {}) { done.trim(needed); }
 
 private:
     struct Dense { MBuf w, bias; };   // a matrix or a norm, bf16

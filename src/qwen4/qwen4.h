@@ -117,7 +117,7 @@ private:
     static void ngramRows(const PleW& pw, const Ngram& tok, NgramRow* out);
     void readStepRows(const Ngram* tok, int first, int n);
     void readInputs(const Inputs& to, int first, int T);
-    void encodeInputs(Cmd& c, const Inputs& from, int T);
+    void encodeInputs(Cmd& c, const Inputs& from, int T, const Spans& spans);
     template <class Fn> void statePieces(int at, Fn f) const;
     void encodeState(Cmd& c, MBuf blob, int at, bool save);
     enum Mul { kProj, kHead, kDown, kOut, kGdnProj };

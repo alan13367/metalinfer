@@ -12,11 +12,14 @@ MBuf PictureCache::get(const ImageId& id) {
 
 void PictureCache::put(const ImageId& id, MBuf rows, size_t bytes) { all.push_back({id, rows, bytes, ++clock}); }
 
-void PictureCache::trim() {
+void PictureCache::trim(const std::function<bool(const ImageId&)>& needed) {
     size_t total = 0;
     for (const Entry& e : all) total += e.bytes;
     while (total > kKeep) {
-        auto oldest = std::min_element(all.begin(), all.end(), [](const Entry& a, const Entry& b) { return a.used < b.used; });
+        auto oldest = all.end();
+        for (auto e = all.begin(); e != all.end(); ++e)
+            if ((oldest == all.end() || e->used < oldest->used) && !(needed && needed(e->id))) oldest = e;
+        if (oldest == all.end()) return;
         total -= oldest->bytes;
         Metal::get().release(oldest->rows);
         all.erase(oldest);
