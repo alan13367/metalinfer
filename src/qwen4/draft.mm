@@ -17,7 +17,7 @@ void Qwen4::encodeTap(Cmd& c, int li, int first, int T, int all) {
 void Qwen4::encodeFlash(Cmd& c, const Spans& spans, int all) {
     if (!flash) return;
     std::vector<DFlash::Span> own;
-    if (all > kStep) {
+    if (all > kStep && spans.size() == 1) {
         const Span& n = spans[0];
         own.push_back({n.lane, 0, all - flashFirst(all), n.at.v + flashFirst(all), drafter.line()});
     } else for (const Span& n : spans) own.push_back({n.lane, n.first, n.T, n.at, drafter.line()});

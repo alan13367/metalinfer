@@ -57,24 +57,26 @@ kernel void hc_up(device const uchar* W [[buffer(0)]], device const uint* SB [[b
     }
 }
 
-// hc_up for up to 8 tokens. One simdgroup = RB*2 output columns.
-template <int RB>
+// hc_up for up to TB*8 tokens. One simdgroup = RB*2 output columns.
+template <int RB, int TB>
 kernel void hc_up_multi(device const uchar* W [[buffer(0)]], device const uint* SB [[buffer(1)]],
                         device const float* Dn [[buffer(2)]], device const float* N [[buffer(3)]],
                         device float* Y [[buffer(4)]], constant int& T [[buffer(5)]], TG_ARGS) {
     constexpr int J = RB * 2;
-    threadgroup float part[8][RB * 8][8];
+    constexpr int TT = TB * 8;
+    threadgroup float part[8][RB * 8][TT];
     const int j0 = (tgid * nsg + sgid) * J;
-    simdgroup_float8x8 a[RB];
-    UNROLL for (int j = 0; j < RB; ++j) a[j] = simdgroup_float8x8(0);
-    tiles<8, 64, 256, 256, RB>(W + (size_t)j0 * 1024, SB + j0 * 16, 0, Dn, DN, lane, a);
-    UNROLL for (int j = 0; j < RB; ++j) simdgroup_store(a[j], &part[sgid][j * 8][0], 8);
+    simdgroup_float8x8 a[RB * TB];
+    UNROLL for (int j = 0; j < RB * TB; ++j) a[j] = simdgroup_float8x8(0);
+    tiles<8, 64, 256, 256, RB, TB>(W + (size_t)j0 * 1024, SB + j0 * 16, 0, Dn, DN, lane, a);
+    UNROLL for (int j = 0; j < RB; ++j)
+        UNROLL for (int b = 0; b < TB; ++b) simdgroup_store(a[j * TB + b], &part[sgid][j * 8][b * 8], TT);
     simdgroup_barrier(mem_flags::mem_threadgroup);
     for (int i = lane; i < T * J; i += 32) {
         const int t = i / J, j = i % J;
         threadgroup const float* u = &part[sgid][j * 4][t];
         device const float* n = N + (size_t)t * HC + j0 + j;
-        Y[t * H + j0 + j] = dot(sig(float4(u[0], u[8], u[16], u[24])), float4(n[0], n[H], n[2 * H], n[3 * H])) * 0.25f;
+        Y[t * H + j0 + j] = dot(sig(float4(u[0], u[TT], u[2 * TT], u[3 * TT])), float4(n[0], n[H], n[2 * H], n[3 * H])) * 0.25f;
     }
 }
 
@@ -96,4 +98,5 @@ kernel void pf_hcmix(device const float4* U [[buffer(0)]], device const float* N
 }
 
 INST("hc_up_one", hc_up<1, 4>)
-INST("hc_up_multi", hc_up_multi<2>)
+INST("hc_up_multi", hc_up_multi<2, 1>)
+INST("hc_up_shared", hc_up_multi<2, 2>)

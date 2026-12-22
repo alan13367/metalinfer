@@ -193,7 +193,14 @@ void Qwen4::loadPipelines() {
           p("attn_step"), p("attn_short"), p("attn_batch"), p("gdn_step"), p("gdn_conv"), p("ple_gate"), p("ple_add")};
     pf = {p("pf_embed"), p("pf_image"), p("pf_rows"), p("pf_score"), p("pf_dot"), p("pf_hcact"), p("pf_hcmix"), p("pf_conv"), p("pf_ring"),
           p("pf_gdn"), p("pf_gnorm"), p("pf_glu"), p("pf_sort"), p("pf_xglu"), p("pf_xdown"), p("pf_moesum")};
-    qmm = {Tiled("wide"), Tiled("up"), Tiled("proj"), Tiled("oproj"), Tiled("router"), Tiled("sglu"), Tiled("sdown")};
+    // The limits are where the times of the kernels cross.
+    sharedUp = p("hc_up_shared");
+    qmm = {.wide = Tiled("wide").upTo(256, 16, 16, 16).upTo(1024, 16, 32, 16).remainder(16, 16),
+           .up = Tiled("up").upTo(32, 16, 16, 1).remainder(16, 1),
+           .proj = Tiled("proj").upTo(128, 32, 16, 4).remainder(32, 4), .oproj = Tiled("oproj").upTo(128, 16, 16, 8).remainder(16, 8),
+           .router = Tiled("router").upTo(512, 8, 16, 8), .sglu = Tiled("sglu").upTo(256, 16, 16, 8),
+           .sdown = Tiled("sdown").upTo(128, 16, 16, 4), .head = Tiled("head", false).upTo(std::max(kShared, DFlash::kQwen4.places), 32, 16, 4).remainder(32, 4),
+           .hcDown = Tiled("hcdown", false).upTo(kShared, 16, 16, 16).remainder(16, 16)};
     sharedDown = p("shared_down_multi");
     pRms = p("rms_row");
     pMtpSum = p("mtp_sum");
@@ -209,19 +216,24 @@ void Qwen4::loadPipelines() {
     pAneAdd = p("ane_add");
     if (!flash) return;
     drafter.loadPipelines();
-    drafting.embed = [this](Cmd& c, MBuf ids, MBuf x) {
+    drafting.embed = [this](Cmd& c, MBuf ids, MBuf x, int T) {
         c.bind(pf.embed, {embed.w, embed.sb, ids, x}, {1});
-        c.threads(pf.embed, 512, DFlash::kBlock, 256);
+        c.threads(pf.embed, 512, T, 256);
     };
     // Only the first and the last rows of the matrix, as the drafts are chosen from those.
-    drafting.head = [this, plain = p("df_plain")](Cmd& c, MBuf in, MBuf, MBuf logits) {
-        constexpr int T = DFlash::kBlock, common = DFlash::kQwen4.common, special = DFlash::kSpecial;
+    drafting.head = [this, plain = p("df_plain")](Cmd& c, MBuf in, MBuf, MBuf logits, int T) {
+        constexpr int common = DFlash::kQwen4.common, special = DFlash::kSpecial;
         c.bind(plain, {in, s.mxd}, {});
         c.threads(plain, 512 * T, 1, 256);
         c.barrier();
         const size_t end = cfg.vocab - special;
+        const MBuf w = lmHead.w.at(end * 2048 * 6 / 8), sb = lmHead.sb.at(end * 32 * F), rest = logits.at(common * F);
+        if (T > kStep) {
+            encodeTiled(c, qmm.head, lmHead.w, lmHead.sb, s.mxd, logits, common, 2048, common + special, T);
+            encodeTiled(c, qmm.head, w, sb, s.mxd, rest, special, 2048, common + special, T);
+            return;
+        }
         c.run(multi.head, {lmHead.w, lmHead.sb, s.mxd, logits, s.mxd, s.mxd}, {common, common + special, T, 0}, common / 32, 4);
-        c.run(multi.head, {lmHead.w.at(end * 2048 * 6 / 8), lmHead.sb.at(end * 32 * F), s.mxd, logits.at(common * F), s.mxd, s.mxd},
-              {special, common + special, T, 0}, special / 32, 4);
+        c.run(multi.head, {w, sb, s.mxd, rest, s.mxd, s.mxd}, {special, common + special, T, 0}, special / 32, 4);
     };
 }

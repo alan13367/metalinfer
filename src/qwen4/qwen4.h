@@ -15,6 +15,7 @@ class Qwen4 final : public Model {
 public:
     static constexpr int kChunk = 4096;   // tokens per prefill chunk
     static constexpr int kGpuChunk = 2048;   // the same without the Neural Engine, where more gain nothing
+    static constexpr int kShared = 24;       // tokens of a pass that several lanes share, USERS in the kernels
 
     void load(const std::string& dir, const ModelOptions& options) override;
     void sleep() override;
@@ -29,6 +30,7 @@ public:
     void restore(MBuf blob, int at) override;
     bool prefill(const int* ids, int n, const PrefillHooks* hooks = nullptr, const std::vector<ImageSpan>& images = {}) override;
     void step(const int* ids, int T, const int* after) override;
+    int widest() const override { return flash ? kShared : kStep; }
     void stepAll(const std::vector<Part>& parts) override;
     void commit(int accepted, const int* path) override;
     int draft(int next, int* out, int k, const Dice& dice, int place, int* after, double* chance) override;
@@ -36,7 +38,7 @@ public:
     using Model::draft;
     float* logits(int t = 0) const override { return (float*)s.logits.host() + (size_t)t * cfg.vocab; }
     DraftCosts costs() const override {
-        if (flash) return {.pass = 12, .many = 2, .check = 1.25, .draft = 2.5, .token = 0, .depth = 7};
+        if (flash) return {.pass = 11, .many = 2.5, .check = 1, .draft = 2.4, .token = 0, .depth = 7, .tile = 6};
         return {.pass = 11.5, .many = 1.2, .check = 1.2, .draft = 0, .token = 0.95, .depth = 6};
     }
     void profile(int T, int ctx) override;
@@ -103,11 +105,12 @@ private:
     struct {
         Pipe embed, image, rows, score, dot, hcAct, hcMix, conv, ring, gdn, gnorm, glu, sort, xglu, xdown, moeSum;
     } pf;
-    struct { Tiled wide, up, proj, oproj, router, sglu, sdown; } qmm;
-    Pipe sharedDown, pRms, pMtpSum, pHidden, pArgPart, pArgPick, pAnePut, pAneGet, pAnePutGates, pAneGetGates, pAneNorm, pAneStream, pAneAdd;
+    struct { Tiled wide, up, proj, oproj, router, sglu, sdown, head, hcDown; } qmm;
+    Pipe sharedDown, sharedUp, pRms, pMtpSum, pHidden, pArgPart, pArgPick, pAnePut, pAneGet, pAnePutGates, pAneGetGates, pAneNorm, pAneStream, pAneAdd;
 
     Cmd lastPass;
-    double napSec[kStep + 1] = {0};       // how long step() may sleep before polling
+    bool holdLast = false;   // the chunk being encoded leaves the update of its last token pending
+    double napSec[kShared + 1] = {0};       // how long step() may sleep before polling
 
     void loadWeights();
     HcW loadHc(const std::string& prefix);
@@ -125,7 +128,10 @@ private:
     /// Where the 16 table rows of a token are.
     static void ngramRows(const PleW& pw, const Ngram& tok, NgramRow* out);
     void readStepRows(const Ngram* tok, int first, int n);
+    void readIds(const Inputs& to, int first, int T);
+    void readRows(const Inputs& to, int first, int T);
     void readInputs(const Inputs& to, int first, int T);
+    void encodeRows(Cmd& c, const Inputs& from, int T);
     void encodeInputs(Cmd& c, const Inputs& from, int T, const Spans& spans);
     template <class Fn> void statePieces(int at, Fn f) const;
     void encodeState(Cmd& c, MBuf blob, int at, bool save);
@@ -136,7 +142,7 @@ private:
     /// `score`: where in s.score the scores of the key blocks go.
     void encodeAttn(Cmd& c, int li, const Span& n, size_t score = 0);
     void encodeHC(Cmd& c, const HcW& h, int T, bool write);
-    void encodeMoe(Cmd& c, const MoeW& m, int T);
+    void encodeMoe(Cmd& c, int li, int T);
     void encodeGdnStep(Cmd& c, int li, const Span& n);
     void encodeSettle(Cmd& c);
     void encodeLayer(Cmd& c, int li, int T, const Spans& spans, bool write);
@@ -144,7 +150,7 @@ private:
     void encodeChunkMix(Cmd& c, const HcW& h, int T);
     // Parts of a layer for a chunk.
     void encodePle(Cmd& c, int li, int T, int at, bool write);
-    void encodeMixer(Cmd& c, int li, int T, int at);
+    void encodeMixer(Cmd& c, int li, int T, int at, bool hold);
     void encodeRouting(Cmd& c, int li, int T);
     void encodeExperts(Cmd& c, int li);
     void encodeExpertsOut(Cmd& c, int li, int T);
@@ -161,13 +167,14 @@ private:
     void encodeMtp(Cmd& c, MBuf streams, MBuf next, int T, int at, bool logits);
     int encodeCatchUp(Cmd& c, int next, bool logits);
     void flushMtp(int next);
-    void encodeStep(Cmd& c, const Inputs& from, int T, const Spans& spans, bool allLogits);
+    void encodeStep(Cmd& c, const Inputs& from, int T, const Spans& spans, bool allLogits, bool early = false);
     /// T tokens of a lane as part of a step, from place `first` on.
     Span spanOf(int lane, int first, int T, int limit) const { return {lane, first, T, live[lane].par, limit, live[lane].par.at(2 * sizeof(int))}; }
     /// Takes the tokens of a step into the sequence of the lane in use.
     void take(const int* ids, int T);
-    /// Runs a pass of T tokens that was encoded in advance, and `encode` meanwhile.
-    void run(Cmd c, int T, const std::function<void()>& encode);
+    /// Runs a pass of T tokens that was encoded in advance. Meanwhile `rows` reads their
+    /// n-gram rows, and `encode` prepares the next one.
+    void run(Cmd c, int T, const std::function<void()>& rows, const std::function<void()>& encode);
     void setPassArgs();
     void dropAhead() {
         for (Live& l : live) for (Ahead& a : l.ahead) a = {};

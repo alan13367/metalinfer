@@ -24,22 +24,22 @@ void Qwen4::allocState() {
     const size_t T = kChunk;
     s.x = al(T * 8192); s.nrm = al(T * 8192); s.dn = al(T * 288); s.mxd = al(T * 2048); s.br = al(T * 2048);
     s.idx = al(T * 8); s.sc = al(T * 8); s.sg = al(T);
-    s.slot = al(1 + kStep * 8 * 10);
+    s.slot = al(1 + kShared * 8 * (kShared + 2));
     s.ord = al(T * 8); s.inv = al(T * 8); s.task = al(3 * (kParts * 256 + T)); s.args = al(kParts * 6); s.rms = al(T * 4);
     s.plE = al(T * 2048); s.mE = al(T * 2048);
     s.mIds = al(kHidden); s.mOut = al(kStep); s.mBest = al(64);
     s.iq = al(T * 512); s.sel = al(T * 513); s.score = al(kScores);
-    s.logits = al((size_t)kStep * cfg.vocab); s.mLog = al(cfg.vocab);
+    s.logits = al((size_t)kShared * cfg.vocab); s.mLog = al(cfg.vocab);
     s.settle = al(2);
     arena = al(T * kArena);
     layoutArena(s, arena, T);
     auto inputs = [&](size_t n) { return Inputs{al(n + 1), MBuf(Metal::get().alloc(n * 16 * 80))}; };
     for (Inputs& i : in) i = inputs(T);
-    mixed = inputs(kStep);
+    mixed = inputs(kShared);
     if (flash) {
         drafter.allocState(DFlash::kWindow, kFlashRing);
         // A draft runs while no pass does, so it borrows their buffers.
-        const size_t n = DFlash::kBlock;
+        const size_t n = DFlash::kQwen4.places;
         drafting.x = s.x; drafting.in = s.nrm; drafting.sums = s.dn; drafting.br = s.br;
         drafting.p = al(n * 2 * DFlash::kQwen4.inter); drafting.q = al(n * 2048); drafting.y = al(n * 2048); drafting.ySums = al(n * 32);
         drafting.act = al(n * DFlash::kQwen4.inter); drafting.actSums = al(n * DFlash::kQwen4.inter / 64);

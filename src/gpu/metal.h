@@ -88,6 +88,10 @@ struct Cmd {
     void begin();
     /// Submits what is encoded so far and continues in a new command buffer.
     void split();
+    /// Continues in a new command buffer without submitting what is encoded so far:
+    /// start() does that, before commit().
+    void cut();
+    void start();
     /// Submits what is encoded so far, which sets the event once it has run.
     void signalEvent(id<MTLSharedEvent> ev, uint64_t value);
     /// Submits what is encoded so far. What follows, up to the next split, keeps
@@ -146,5 +150,6 @@ struct Cmd {
     /// to wait for.
     uint64_t splitSignal();
     bool waitSignal(double until, uint64_t value);
-    double gpuSeconds() const { return cb.GPUEndTime - cb.GPUStartTime; }
+    /// From the start of the first part to the end of the last.
+    double gpuSeconds() const { return cb.GPUEndTime - (parts.empty() ? cb : parts[0]).GPUStartTime; }
 };

@@ -134,7 +134,8 @@ kernel void pf_conv(device const float* P [[buffer(0)]], device const float* Rin
     Q[(size_t)t * HC + c] = silu(dot(v, Cw[c]));
 }
 
-// Keeps the last 3 raw projections. grid = (8192, 3)
+// Keeps the last 4 raw projections, one more than the convolution looks back, for
+// those who go on before the last token. grid = (8192, 4)
 kernel void pf_ring(device const float* P [[buffer(0)]], device float* Ring [[buffer(1)]],
                     constant int& pos [[buffer(2)]], constant int& T [[buffer(3)]],
                     uint2 gid [[thread_position_in_grid]]) {
@@ -142,11 +143,13 @@ kernel void pf_ring(device const float* P [[buffer(0)]], device float* Ring [[bu
     if (t >= 0) Ring[((pos + t) & (RING - 1)) * HC + gid.x] = P[(size_t)t * PG + gid.x];
 }
 
-// GDN recurrence over T tokens; same work split as gdn_step.
+// GDN recurrence over T tokens; same work split as gdn_step. hold.x: the update of the
+// last one goes to slot hold.y of Rep instead of the state.
 kernel void pf_gdn(device const float* Q [[buffer(0)]], device const float* P [[buffer(1)]],
                    device float4* St [[buffer(2)]], device const float* Aexp [[buffer(3)]],
                    device const float* Dt [[buffer(4)]], device float* Y [[buffer(5)]],
-                   constant int& T [[buffer(6)]], TG_ARGS) {
+                   device float* Rep [[buffer(6)]], constant int& T [[buffer(7)]], constant int& hold [[buffer(8)]],
+                   constant int& slot [[buffer(9)]], TG_ARGS) {
     const uint hv = tgid, hk = hv / 2, dv0 = sgid * 8;
     const float ae = Aexp[hv], dt = Dt[hv];
     device float4* sp = St + (hv * 128 + dv0) * 32 + lane;
@@ -165,9 +168,20 @@ kernel void pf_gdn(device const float* Q [[buffer(0)]], device const float* P [[
         float b = sig(p[12320 + hv]);
         device const float4* v = (device const float4*)(qp + 4096 + hv * 128 + dv0);
         float4 kv0, kv1;
+        const bool held = hold && t == T - 1;
+        if (held) { UNROLL for (int r = 0; r < 8; ++r) sp[r * 32] = s[r]; }
         UNROLL for (int r = 0; r < 8; ++r) s[r] *= g;
         UNROLL for (int r = 0; r < 4; ++r) { kv0[r] = dot(s[r], k); kv1[r] = dot(s[r + 4], k); }
         float4 d0 = (v[0] - simd_sum(kv0)) * b, d1 = (v[1] - simd_sum(kv1)) * b;
+        if (held) {
+            device float* u = Rep + (slot * 8 * 32 + hv) * REP;
+            if (sgid == 0) ((device float4*)u)[lane] = k;
+            if (lane == 0) {
+                *(device float4*)(u + 128 + dv0) = d0;
+                *(device float4*)(u + 132 + dv0) = d1;
+                if (sgid == 0) u[256] = g;
+            }
+        }
         UNROLL for (int r = 0; r < 4; ++r) {
             s[r] += k * d0[r];
             s[r + 4] += k * d1[r];
@@ -182,7 +196,7 @@ kernel void pf_gdn(device const float* Q [[buffer(0)]], device const float* P [[
             y[1] = kv1;
         }
     }
-    UNROLL for (int r = 0; r < 8; ++r) sp[r * 32] = s[r];
+    if (!hold) { UNROLL for (int r = 0; r < 8; ++r) sp[r * 32] = s[r]; }
 }
 
 // Gated output norm, one simdgroup per (token, value head), in place.

@@ -33,6 +33,7 @@ struct DraftCosts {
     double draft;   // drafting at all
     double token;   // and for every drafted token
     int depth;      // most tokens worth drafting at once
+    double tile = 0;   // and for every 16 tokens after the first 16
 };
 
 /// What Model::draftAll does for one lane; see Model::draft for the arguments.
@@ -133,7 +134,9 @@ public:
     virtual void commit(int accepted, const int* path = nullptr) = 0;
     /// What one lane adds to a shared pass, as in step().
     struct Part { int lane; const int* ids; int T; const int* after; };
-    /// step() for several lanes at once, with kStep tokens in total at most. The
+    /// Most tokens of a pass that several lanes share.
+    virtual int widest() const { return kStep; }
+    /// step() for several lanes at once, with widest() tokens in total at most. The
     /// logits of all parts follow each other. Each lane then needs its commit().
     virtual void stepAll(const std::vector<Part>& parts) = 0;
     /// Proposes up to k tokens to follow `next`, the token sampled from the

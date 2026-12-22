@@ -24,9 +24,10 @@ public:
         bool causal;     // whether a token of the block sees only the ones before it
         double trust;    // below 1: it is surer of itself than it should be
         int common;      // it only proposes the first so many tokens, and the last kSpecial; 0: all
+        int places;      // most tokens of a run, for all lanes together
     };
     static constexpr int kSpecial = 512;     // what a tokenizer adds at the end, such as the marks around tool calls
-    static constexpr Shape kGlimmer = {6656, 19968, 32, 8, false, 0.7, 0}, kQwen4 = {2048, 6144, 16, 2, true, 0.7, 131072};
+    static constexpr Shape kGlimmer = {6656, 19968, 32, 8, false, 0.7, 0, 8}, kQwen4 = {2048, 6144, 16, 2, true, 0.7, 131072, 32};
 
     /// Reads the config. Nothing else works, and present() is false, until then.
     void open(const std::string& dir, int vocab, const Shape& shape);
@@ -56,12 +57,12 @@ public:
 
     /// What a draft shares with the large model: two of its matrices, and scratch.
     struct Shared {
-        std::function<void(Cmd&, MBuf ids, MBuf x)> embed;                  // the block's tokens to streams
-        std::function<void(Cmd&, MBuf in, MBuf sums, MBuf logits)> head;    // inputs of a matrix to logits[8][columns()]
+        std::function<void(Cmd&, MBuf ids, MBuf x, int T)> embed;                  // T tokens to streams
+        std::function<void(Cmd&, MBuf in, MBuf sums, MBuf logits, int T)> head;    // inputs of a matrix to logits[T][columns()]
         MBuf x, in, sums, p, act, actSums, q, y, ySums, br;
     };
-    /// Drafts up to 7 tokens to follow `next`, or 3 for each of two lanes, or 1 for each of
-    /// more. par: where the position of `next` is, one buffer for each of them. With
+    /// Drafts up to 7 tokens to follow `next`, or fewer for each of several lanes if they do
+    /// not fit in a run otherwise. par: where the position of `next` is, one buffer for each of them. With
     /// `after` they are a tree, as in Model::draft: the places in it that are likeliest to
     /// be reached. chance[i]: that the reply gets to out[i].
     void draft(const std::vector<Drafting*>& all, const std::vector<MBuf>& par, const Shared& shared);
@@ -100,8 +101,8 @@ private:
     std::vector<int> aheadOf;  // if it is for these lanes
     double nap = 0;          // how long draft() may sleep before polling
 
-    /// Tokens in the block of each of n lanes.
-    static int rowsOf(int n) { return n == 1 ? kBlock : n == 2 ? kBlock / 2 : kBlock / Model::kLanes; }
+    /// Tokens in the block of each of n lanes: a power of two, so that none lies in two tiles.
+    int rowsOf(int n) const { return std::min(kBlock, of.places / (n == 3 ? 4 : n)); }
     void encode(Cmd& c, const std::vector<int>& lanes, const std::vector<MBuf>& par, const Shared& shared);
     /// Picks the drafts from what the GPU left in logits and rank, in `rows` rows from `first` on.
     int grow(const Drafting& d, int first, int rows) const;

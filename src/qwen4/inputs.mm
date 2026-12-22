@@ -64,7 +64,7 @@ void Qwen4::readStepRows(const Ngram* tok, int first, int n) {
 /// A chunk's rows: up to 200,000 scattered reads. The SSD needs many of them in
 /// flight at once, and read() from many threads beats faulting in the mapping
 /// (cold: 0.3 s instead of 1.3 s).
-static void readRows(const std::vector<NgramRow>& rows, uint8_t* out) {
+static void readScattered(const std::vector<NgramRow>& rows, uint8_t* out) {
     constexpr size_t kThreads = 64;
     std::atomic<bool> ok = true;
     std::vector<std::thread> threads;
@@ -81,16 +81,26 @@ static void readRows(const std::vector<NgramRow>& rows, uint8_t* out) {
     check(ok, "cannot read the n-gram table");
 }
 
-/// Fills `to` with the inputs of T tokens of the history: their ids (and the id
-/// after them, for the draft head) and their raw n-gram rows.
-void Qwen4::readInputs(const Inputs& to, int first, int T) {
-    const double t0 = nowSec();
+/// Fills `to` with the ids of T tokens of the history, and the id after them for the
+/// draft head.
+void Qwen4::readIds(const Inputs& to, int first, int T) {
     const std::vector<int>& h = seq->history;
     int* ids = (int*)to.ids.host();
     for (int t = 0; t <= T; t++) {
         ids[t] = first + t < (int)h.size() ? h[first + t] : 0;
         check(ids[t] >= 0 && ids[t] < embed.M, "token id out of range");
     }
+}
+
+/// The same with their raw n-gram rows.
+void Qwen4::readInputs(const Inputs& to, int first, int T) {
+    readIds(to, first, T);
+    readRows(to, first, T);
+}
+
+void Qwen4::readRows(const Inputs& to, int first, int T) {
+    const double t0 = nowSec();
+    const std::vector<int>& h = seq->history;
     if (T <= kStep) {
         Ngram tok[kStep];
         for (int t = 0; t < T; t++) tok[t] = ngramAt(h, first + t);
@@ -102,17 +112,21 @@ void Qwen4::readInputs(const Inputs& to, int first, int T) {
         if (!L.ple.on) continue;
         std::vector<NgramRow> rows((size_t)T * 16);
         for (int t = 0; t < T; t++) ngramRows(L.ple, ngramAt(h, first + t), &rows[(size_t)t * 16]);
-        readRows(rows, (uint8_t*)to.rows.host());
+        readScattered(rows, (uint8_t*)to.rows.host());
     }
 }
 
-/// Expands the inputs of the T tokens of a pass to the residual streams s.x and
-/// the n-gram embeddings s.plE.
+/// Expands the n-gram rows of the T tokens of a pass to their embeddings, s.plE.
+void Qwen4::encodeRows(Cmd& c, const Inputs& from, int T) {
+    c.bind(pf.rows, {from.rows, s.plE}, {});
+    c.threads(pf.rows, 32, (size_t)T * 16, 256);
+    c.barrier();
+}
+
+/// Expands the ids of the T tokens of a pass to the residual streams s.x.
 void Qwen4::encodeInputs(Cmd& c, const Inputs& from, int T, const Spans& spans) {
     c.bind(pf.embed, {embed.w, embed.sb, from.ids, s.x}, {4});
     c.threads(pf.embed, 512, T, 256);
-    c.bind(pf.rows, {from.rows, s.plE}, {});
-    c.threads(pf.rows, 32, (size_t)T * 16, 256);
     c.barrier();
     // The placeholders of a picture get its embeddings. The n-gram table has
     // seen them as tokens, so there they stay what they are. The lane in use need

@@ -70,7 +70,7 @@ int main(int argc, char** argv) {
             for (int l = 0; l < lanes; l++) {
                 Talk& t = talks[l];
                 // Mostly the same widths, for which the next pass is encoded in advance.
-                const int T = random(0, 3) ? Model::kStep / lanes : random(1, Model::kStep / lanes);
+                const int most = std::min(Model::kStep, m.widest() / lanes), T = random(0, 3) ? most : random(1, most);
                 if (t.done + T > N) continue;
                 ids[l] = {t.ids[t.context + t.done]};
                 after[l] = path[l] = {0};
@@ -121,6 +121,34 @@ int main(int argc, char** argv) {
             printf("%d together, context %4d: %2d tokens, mean difference %.4f, worst %.2f\n", lanes, t.context, t.n, mean, t.worst);
             EXPECT_EQ(mean < 0.15, true);
         }
+    }
+    for (int lanes = 1; m.costs().token == 0 && lanes <= Model::kLanes; lanes++) {   // Shared runs of a draft model, against one for each.
+        const Dice greedy{.params = {.greedy = true}};
+        int out[2][Model::kLanes][Model::kStep], after[2][Model::kLanes][Model::kStep], same = 0, all = 0;
+        double chance[2][Model::kLanes][Model::kStep], worst = 0;
+        std::vector<Drafting> one, shared;
+        for (int l = 0; l < lanes; l++) {
+            m.use(l);
+            m.restore(talks[l].start, talks[l].context);
+            for (int k = 0; k < 2; k++)
+                (k ? shared : one).push_back({l, talks[l].ids[talks[l].context], Model::kStep - 1, &greedy, 0, out[k][l],
+                                              m.branches() ? after[k][l] : nullptr, chance[k][l]});
+        }
+        std::vector<Drafting*> together;
+        for (int l = 0; l < lanes; l++) {
+            m.draftAll({&one[l]});
+            together.push_back(&shared[l]);
+        }
+        m.draftAll(together);
+        for (int l = 0; l < lanes; l++) {
+            EXPECT_EQ(one[l].got > 0 && shared[l].got > 0, true);
+            if (m.branches()) continue;   // a tree has fewer places when it shares, so it is another one
+            for (int i = 0; i < std::min(one[l].got, shared[l].got) && out[0][l][i] == out[1][l][i]; i++, same++)
+                worst = std::max(worst, fabs(chance[0][l][i] - chance[1][l][i]));
+            all += std::min(one[l].got, shared[l].got);
+        }
+        printf("drafts for %d: %d of %d as in runs of their own, chances differ by up to %.3f\n", lanes, same, all, worst);
+        EXPECT_EQ(same * 10 >= all * 8 && worst < 0.1, true);
     }
     if (m.sees()) {   // The lane in use has stopped in the middle of a picture, and is not in the pass.
         for (int l = 0; l < 2; l++) {

@@ -83,6 +83,54 @@ kernel void qmm(device const uchar* W [[buffer(0)]], device const uint* SB [[buf
         UNROLL for (int j = 0; j < 4; ++j) simdgroup_store(a[i][j], y + i * 8 * yStride + j * 8, yStride);
 }
 
+// The same for few tokens, TB * 8 per threadgroup. The kernel above gives each
+// threadgroup 32 rows, so with few tokens a small matrix keeps only some of the cores
+// busy. Here SP simdgroups share the K columns of each of the SEG segments, for RB * 8
+// rows. With many tokens it loses, because each block of them reads the weights again.
+template <int BITS, int G, int K, int SEG, int RB, int SP, int TB, int POST = kRaw>
+kernel void qmm_few(device const uchar* W [[buffer(0)]], device const uint* SB [[buffer(1)]],
+                    device const float* X [[buffer(2)]], device float* Y [[buffer(3)]],
+                    constant int& M [[buffer(4)]], constant int& xStride [[buffer(5)]], constant int& yStride [[buffer(6)]],
+                    uint2 tg [[threadgroup_position_in_grid]], uint sgid [[simdgroup_index_in_threadgroup]],
+                    uint nsg [[simdgroups_per_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    constexpr int R = RB * 8, N = SEG * SP, KS = K / SP, TT = TB * 8;
+    threadgroup float part[N][R][TT];
+    const int seg = sgid / SP, row0 = tg.x * R;
+    const size_t first = (size_t)seg * M + row0, t0 = (size_t)tg.y * TT;
+    simdgroup_float8x8 a[RB * TB];
+    UNROLL for (int j = 0; j < RB * TB; ++j) a[j] = simdgroup_float8x8(0);
+    tiles<BITS, G, K, KS, RB, TB>(W + first * (K * BITS / 8), SB + (BITS == 16 ? 0 : first * (K / G)), (sgid % SP) * KS,
+                                  X + t0 * xStride + seg * K, xStride, lane, a);
+    UNROLL for (int j = 0; j < RB; ++j)
+        UNROLL for (int b = 0; b < TB; ++b) simdgroup_store(a[j * TB + b], &part[sgid][j * 8][b * 8], TT);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int i = sgid * 32 + lane; i < R * TT; i += nsg * 32) {
+        const int r = i / TT, t = i % TT;
+        float v = 0;
+        UNROLL for (int n = 0; n < N; ++n) v += part[n][r][t];
+        if (POST == kHcDown) v = row0 + r < 256 ? silu(v * 0.25f) : 2.0f * sig(v * 0.25f);
+        Y[(t0 + t) * yStride + row0 + r] = v;
+    }
+}
+
+// By rows and tokens per threadgroup, as in Qwen4::loadPipelines().
+INST("qmm_wide_16x16", qmm_few<8, 64, 2048, 4, 2, 4, 2>)
+INST("qmm_wide_16x32", qmm_few<8, 64, 2048, 4, 2, 4, 4>)
+INST("qmm_hcdown_16x16", qmm_few<8, 64, 2048, 4, 2, 4, 2, kHcDown>)
+INST("qmm_hcdown_16x8", qmm_few<8, 64, 2048, 4, 2, 4, 1, kHcDown>)
+INST("qmm_oproj_16x16", qmm_few<8, 64, 2048, 2, 2, 4, 2>)
+INST("qmm_oproj_16x8", qmm_few<8, 64, 2048, 2, 2, 4, 1>)
+INST("qmm_proj_32x8", qmm_few<8, 64, 2048, 1, 4, 4, 1>)
+INST("qmm_wide_16x8", qmm_few<8, 64, 2048, 4, 2, 4, 1>)
+INST("qmm_up_16x8", qmm_few<8, 64, 256, 1, 2, 1, 1>)
+INST("qmm_head_32x8", qmm_few<6, 64, 2048, 1, 4, 4, 1>)
+INST("qmm_proj_32x16", qmm_few<8, 64, 2048, 1, 4, 4, 2>)
+INST("qmm_sglu_16x16", qmm_few<8, 128, 2048, 1, 2, 8, 2>)
+INST("qmm_router_8x16", qmm_few<16, 64, 2048, 1, 1, 8, 2>)
+INST("qmm_sdown_16x16", qmm_few<8, 128, 512, 1, 2, 4, 2>)
+INST("qmm_up_16x16", qmm_few<8, 64, 256, 1, 2, 1, 2>)
+INST("qmm_head_32x16", qmm_few<6, 64, 2048, 1, 4, 4, 2>)
+
 INST("qmm_wide", qmm<8, 64, 8192, 4>)
 INST("qmm_wide_rest", qmm<8, 64, 8192, 1>)
 INST("qmm_oproj", qmm<8, 64, 4096, 4>)

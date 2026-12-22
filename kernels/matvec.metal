@@ -68,9 +68,10 @@ template <int BITS> inline float2 weights2(device const uchar* w, int k) {
     return float2(q & 63, (q >> 6) & 63);
 }
 
-// a[j] += W * X^T over KS columns from `col`, for the RB blocks of 8 rows that
-// start at w/sb. Rows of X are tokens; a[j] is [row][token].
-template <int BITS, int G, int K, int KS, int RB>
+// a[j * TB + b] += W * X^T over KS columns from `col`, for the RB blocks j of 8 rows
+// that start at w/sb and the TB blocks b of 8 tokens. Rows of X are tokens; each a[]
+// is [row][token].
+template <int BITS, int G, int K, int KS, int RB, int TB = 1>
 inline void tiles(device const uchar* w, device const uint* sb, int col, device const float* x, ulong xStride,
                   uint lane, thread simdgroup_float8x8* a) {
     constexpr int BYTES = K * BITS / 8, NG = K / G;
@@ -84,13 +85,13 @@ inline void tiles(device const uchar* w, device const uint* sb, int col, device 
             c[j] = float2(sb_s(v), sb_b(v));
         }
         UNROLL for (int k = 0; k < 64; k += 8) {
-            simdgroup_float8x8 xt, wt;
-            simdgroup_load(xt, x + g + k, xStride, ulong2(0, 0), true);
+            simdgroup_float8x8 xt[TB], wt;
+            UNROLL for (int b = 0; b < TB; ++b) simdgroup_load(xt[b], x + b * 8 * xStride + g + k, xStride, ulong2(0, 0), true);
             UNROLL for (int j = 0; j < RB; ++j) {
                 float2 v = weights2<BITS>(w + (size_t)j * 8 * BYTES, g + k + f.y);
                 if (BITS != 16) v = v * c[j].x + c[j].y;
                 reinterpret_cast<thread float2&>(wt) = v;
-                simdgroup_multiply_accumulate(a[j], wt, xt, a[j]);
+                UNROLL for (int b = 0; b < TB; ++b) simdgroup_multiply_accumulate(a[j * TB + b], wt, xt[b], a[j * TB + b]);
             }
         }
     }

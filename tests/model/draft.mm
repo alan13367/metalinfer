@@ -57,29 +57,31 @@ int main(int argc, char** argv) {
     *(int*)par.host() = context;
     // Drafts for n lanes. Returns the block's streams, normalised, as the large model's head would get them.
     const Dice dice{.params = {.greedy = true}};
+    auto rowsOf = [&](int n) { return std::min(8, shape.places / n); };
     auto draft = [&](int n) {
+        const int rows = rowsOf(n);
         int out[2][7];
         Drafting one{.lane = 0, .next = 1, .most = 7, .dice = &dice, .out = out[0]}, two{.lane = 1, .next = 1, .most = 7, .dice = &dice, .out = out[1]};
         std::vector<Drafting*> all = {&one};
         if (n == 2) all.push_back(&two);
         d.draft(all, std::vector<MBuf>(n, par),
-                {[&, n](Cmd& c, MBuf, MBuf to) {
+                {[&, n](Cmd& c, MBuf, MBuf to, int) {
                      c.finish();
                      id<MTLBlitCommandEncoder> e = [c.cb blitCommandEncoder];
-                     const size_t part = (size_t)8 / n * hidden * F;
+                     const size_t part = (size_t)rows * hidden * F;
                      for (int i = 0; i < n; i++) [e copyFromBuffer:start.b sourceOffset:0 toBuffer:to.b destinationOffset:i * part size:part];
                      [e endEncoding];
                      c.enc = [c.cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
                  },
-                 [](Cmd&, MBuf, MBuf, MBuf) {}, x, in, sums, p, act, actSums, q, y, ySums, br});
-        std::vector<float> end(8 * hidden);
+                 [](Cmd&, MBuf, MBuf, MBuf, int) {}, x, in, sums, p, act, actSums, q, y, ySums, br});
+        std::vector<float> end((size_t)rows * n * hidden);
         for (size_t i = 0; i < end.size(); i++) end[i] = (float)((const __fp16*)in.host())[i] * 16;
         return end;
     };
     const std::vector<float> end = draft(1), both = draft(2);
     fwrite(end.data(), F, end.size(), f);
     fclose(f);
-    const auto half = both.begin() + 4 * hidden;
+    const auto half = both.begin() + (size_t)rowsOf(2) * hidden;
     EXPECT_EQ(std::equal(both.begin(), half, half), true);
     if (shape.causal) EXPECT_EQ(std::equal(both.begin(), half, end.begin()), true);   // it does not see what is missing
     return finish("draft");

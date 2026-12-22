@@ -18,8 +18,9 @@ void DenseOps::run(Cmd& c, const Dense& d, MBuf x, MBuf sums, MBuf y, int stride
         c.groups2(p, d.M / rows, n, simds);
     };
     if (T == 1) return tiles(wide ? k.oneWide : k.one, 0, 1, wide ? 32 : 64, wide ? 8 : 4);
-    // Tiles of 32 tokens, then of 8 for the rest, unless that fills a large one.
-    const int big = (T + 7) / 32, rest = std::max(0, T - big * 32);
+    // Tiles of 32 tokens, then of 8 for the rest, unless that fills a large one. A single
+    // large one would keep few of the cores busy.
+    const int big = T > 32 ? (T + 7) / 32 : 0, rest = std::max(0, T - big * 32);
     if (big) tiles(k.many, 0, big, 64, 1);
     if (!rest) return;
     // Up to 4096 columns are too few to split 64 rows at a time.

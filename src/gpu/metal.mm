@@ -104,6 +104,16 @@ void Cmd::split() {
     begin();
 }
 
+void Cmd::cut() {
+    finish();
+    parts.push_back(cb);
+    begin();
+}
+
+void Cmd::start() {
+    for (id<MTLCommandBuffer> b : parts) if (b.status == MTLCommandBufferStatusNotEnqueued) [b commit];
+}
+
 void Cmd::signalEvent(id<MTLSharedEvent> ev, uint64_t value) {
     finish();
     [cb encodeSignalEvent:ev value:value];

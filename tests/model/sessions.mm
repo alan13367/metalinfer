@@ -93,21 +93,21 @@ int main(int argc, char** argv) {
         return d;
     };
 
-    {   // Resuming from a snapshot repeats the same computation. Exactly, if chunks
-        // end at the marks, which those of Glimmer do not.
+    {   // Resuming from a snapshot repeats the computation, up to rounding: the last token
+        // was part of a chunk before. The chunks of Glimmer do not end at the marks either.
         SessionCache cache(m);
         const Ids a = text(5000), b = text(3000);
         cache.start(a, {1234});
         const auto first = logits();
         cache.start(b, {});
         EXPECT_EQ(cache.start(a, {1234}).reused, 4999);
-        EXPECT_EQ(maxDiff(first, logits()) <= (qwen ? 0.0 : 0.5), true);
+        EXPECT_EQ(maxDiff(first, logits()) <= (qwen ? 0.001 : 0.5), true);
         m.sleep();
         EXPECT_EQ(m.awake(), false);
         m.wake();
         waitForAne();
         EXPECT_EQ(cache.start(a, {1234}).reused, 4999);
-        EXPECT_EQ(maxDiff(first, logits()) <= (qwen ? 0.0 : 0.5), true);
+        EXPECT_EQ(maxDiff(first, logits()) <= (qwen ? 0.001 : 0.5), true);
         Ids edited(a.begin(), a.begin() + 2500);
         const Ids tail = text(500);
         edited.insert(edited.end(), tail.begin(), tail.end());

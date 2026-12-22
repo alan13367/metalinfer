@@ -287,7 +287,7 @@ void Qwen4::encodeShared(Cmd& c, int T) {
         after(p.job);
         tiles(p, [&](Offload::Tile& b, int t, int count) { get(b.proj[full], s.p, full ? 9856 : 12352, t, count); });
         c.barrier();
-        encodeMixer(c, li, p.n, pos + p.first);
+        encodeMixer(c, li, p.n, pos + p.first, holdLast && p.first + p.n == all);
         tiles(p, [&](Offload::Tile& b, int t, int count) {
             for (int i = 0; i < 2; i++) put(s.gy.at(i * 2048 * F), 4096, b.mixed[i], t, count);
         });

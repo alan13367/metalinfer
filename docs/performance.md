@@ -56,7 +56,28 @@ A pass takes about 12 ms for 1 token and 15 for 2, and 1.2 to 1.3 more for each 
 | First token, short prompt | 194 ms | 280 ms |
 | First token, 16,000 tokens in the cache | 42 ms | 19 ms |
 
+After the work on short prompts and shared passes described below, the same prompts with 160 tokens at most, the engines in turn. Splash had the draft model `incoai/Qwen4-35B-A3B-DFlash2` here, and metalinfer that of RadixArk:
+
+| 160 tokens each | Splash | metalinfer |
+|---|---|---|
+| Qwen4, 1 request | 243, 245 tok/s | 237, 238 tok/s |
+| Qwen4, 4 requests, in total | 279 tok/s | 231, 231 tok/s (190 before, in another series) |
+| First token, 1 and 4 requests | 183–199 and 245 ms | 185–191 and 285–288 ms |
+
+Muse Glimmer, not in turn, so only a rough comparison: 104 against 94 and 96 tok/s for one request, and 65 and 66 against 62 and 64 for four. The same build gave 52 right after other runs, on a warm Mac.
+
 Splash checks trees of up to 16 tokens per pass and gets 5.5 right per pass on these prompts. By its own log a pass takes 19.0 ms for 8 tokens and 23.9 for 16, and with four requests 44 ms for 32. Accuracy was not compared.
+
+## Short prompts of Qwen4
+
+The kernels for prompts are made for tiles of 128 and 32 tokens. With others for few tokens, and without a pass of its own for the last token, which costs 4 to 15 ms (`Model::prefill`, GPU alone):
+
+| Tokens | 12 | 100 | 200 | 300 | 500 | 800 |
+|---|---|---|---|---|---|---|
+| Before | 105 ms | 170 ms | 238 ms | 300 ms | 441 ms | 656–673 ms |
+| After | 41 ms | 114 ms | 186 ms | 265 ms | 425 ms | 648–651 ms |
+
+The times for 100 to 300 tokens are without the last pass, the others still with it. The logits differ from those of the old kernels by a KL divergence of 0.0006.
 
 ## Several requests at once
 
@@ -68,6 +89,17 @@ With a draft model, one run of it drafts for all requests that share a pass. Dif
 | Qwen4, 4 requests | 245, 228 (MTP); 193, 182 (DFlash-2, not drafting when it does not pay) | 240, 222 |
 | Glimmer, 2 requests | 69, 53 | 80, 58 |
 | Glimmer, 4 requests | 60, 55 | 85, 83 |
+
+Since then a shared pass of Qwen4 can have 24 tokens instead of 8, and the draft model 32 places. Four requests of 160 tokens went from 190 to 231 tok/s. Cost with 4 lanes and random tokens:
+
+| Tokens in the pass | 4 | 8 | 12 | 16 | 24 | 32 |
+|---|---|---|---|---|---|---|
+| Time | 18.8 ms | 22.2 ms | 28.9 ms | 30.7 ms | 42.7 ms | 52.8 ms |
+
+- The experts are bound by memory at any width: 0.2 ms for each different expert of a pass. On real text 1 request with 8 tokens needs 19 of them per layer, 4 requests with 4 tokens 61, and with 8 tokens 91.
+- The dense matrices are bound by compute from about 16 tokens on.
+- A draft run for 4 lanes takes 5.1 ms, where it took 13.6.
+- A limit of 16 or of 24 tokens per pass made no measurable difference in tokens per second; 32 was not tried in the server.
 
 The following is older, from before the shared draft runs.
 
@@ -93,6 +125,10 @@ With four requests a round of Glimmer takes about 117 ms: 68 for the pass, 37 fo
 
 | Rejected | Because |
 |---|---|
+| Qwen4: starting a pass before its n-gram rows are read, to generate faster | no measurable gain (222 and 197 instead of 226 and 207 tok/s, the later runs slower for both); kept, as the output is identical |
+| Qwen4: the experts of a shared pass with the kernels for prompts | 20.4 instead of 13.5 ms at 12 tokens |
+| Qwen4: tiles of 32 instead of 16 tokens for shared passes | never faster |
+| Qwen4: fusing small dependent steps of a pass | 160 barriers less saved 0.25 ms, although a pass of 8 tokens without any would take 12.4 instead of 19.3 ms |
 | Ending drafts early on a small logit margin; draft depth 3 | slower |
 | Draft vocabulary below 131,072 | fewer drafts accepted in new code |
 | A fixed sleep before polling the GPU | halves the throughput |

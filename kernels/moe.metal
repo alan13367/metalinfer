@@ -120,20 +120,20 @@ kernel void moe_down(device const uchar* W [[buffer(0)]], device const uint* SB 
 }
 
 // ---------------------------------------------------------------------------
-// Several tokens per pass, T <= 8. Neighbouring tokens share many of their
+// Several tokens per pass, T <= USERS. Neighbouring tokens share many of their
 // experts, so each distinct expert gets a slot and its weights are read once for
 // all of its tokens.
 // Slot: [0] number of slots, then SLOT ints each: expert, its number of users,
-// and the users (tokens). The pair of slot s and its j-th user is number s*8 + j.
+// and the users (tokens). The pair of slot s and its j-th user is number s*USERS + j.
 // Inv: the pair of (token, rank).
 // ---------------------------------------------------------------------------
-constant int SLOT = 10;
+constant int USERS = 24, SLOT = USERS + 2;   // Qwen4::kShared
 
 // topk() for T tokens, one simdgroup each in one threadgroup, plus the slots.
 kernel void topk_multi(device const float* L [[buffer(0)]], device int* Slot [[buffer(1)]],
                        device int* Inv [[buffer(2)]], device float* Sc [[buffer(3)]], constant int& T [[buffer(4)]],
                        uint sgid [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup int id[64], firstOf[64], users[64], slotOf[64];
+    threadgroup int id[USERS * 8], firstOf[USERS * 8], users[USERS * 8], slotOf[USERS * 8];
     float best[8], p[8];
     int idx[8];
     top8(L + sgid * 256, lane, best, idx);
@@ -144,7 +144,7 @@ kernel void topk_multi(device const float* L [[buffer(0)]], device int* Slot [[b
     threadgroup_barrier(mem_flags::mem_threadgroup);
     // Lanes k, k+8, k+16, k+24 look for the expert of this token's pair k.
     const int i = sgid * 8 + (lane & 7), e = id[i];
-    int first = 64;
+    int first = USERS * 8;
     int2 n = 0;   // pairs with this expert: all, before this one
     for (int j = lane >> 3; j < T * 8; j += 4)
         if (id[j] == e) { first = min(first, j); n += int2(1, j < i); }
@@ -172,7 +172,7 @@ kernel void topk_multi(device const float* L [[buffer(0)]], device int* Slot [[b
     if (lane >= 8) return;
     const int s = slotOf[first];
     Slot[3 + s * SLOT + n.y] = sgid;
-    Inv[i] = s * 8 + n.y;
+    Inv[i] = s * USERS + n.y;
 }
 
 // Matrix of one expert times the inputs of its users, two at a time. A block is
@@ -197,9 +197,9 @@ kernel void expert_multi(device const uchar* W [[buffer(0)]], device const uint*
     for (int u = 0; u < n; u += 2) {
         const bool two = u + 1 < n;
         Q a, b;
-        a.load(X + (GLU ? slot[2 + u] * H : (s * 8 + u) * 512) + col, lane);
+        a.load(X + (GLU ? slot[2 + u] * H : (s * USERS + u) * 512) + col, lane);
         if (two) {
-            b.load(X + (GLU ? slot[3 + u] * H : (s * 8 + u + 1) * 512) + col, lane);
+            b.load(X + (GLU ? slot[3 + u] * H : (s * USERS + u + 1) * 512) + col, lane);
             for (int r = 0; r < R; ++r) {
                 const float2 v = simd_sum(Q::eval2(a, b, w + r * RB, sb[r * NG], lane));
                 if (lane == 0) part[sgid][r] = v;
@@ -221,7 +221,7 @@ kernel void expert_multi(device const uchar* W [[buffer(0)]], device const uint*
                 else v += p[lane];
             }
             if (GLU) v *= g / (1.0f + exp(-g));
-            device float* y = Y + (size_t)(s * 8 + u) * (GLU ? 512 : H) + (GLU ? row0 / 2 : row0) + lane;
+            device float* y = Y + (size_t)(s * USERS + u) * (GLU ? 512 : H) + (GLU ? row0 / 2 : row0) + lane;
             y[0] = v.x;
             if (two) y[GLU ? 512 : H] = v.y;
         }

@@ -95,28 +95,40 @@ bool SessionCache::Use::yield() {
 SessionCache::Use::Room SessionCache::Use::room() const {
     if (!relay.writers) return {1, Model::kStep};
     const auto [n, i] = relay.writers();
-    return {n, Model::kStep * (i + 1) / n - Model::kStep * i / n};
+    const int all = cache.m.widest();
+    return {n, std::min(Model::kStep, all * (i + 1) / n - all * i / n)};
 }
 
 /// Drafts for all steps that ask for it, and gives the places that are left in the pass
-/// to the drafts that are likeliest to be right, as long as they are worth their time.
+/// to the drafts that are likeliest to be right: as many as give the most tokens for the time.
 static void draftFor(Model& m, const std::vector<SharedStep*>& all, int total) {
     std::vector<SharedStep*> asking;
     std::vector<Drafting*> drafts;
     for (SharedStep* x : all) if (x->draft) { asking.push_back(x); drafts.push_back(x->draft); }
-    if (drafts.empty() || total >= Model::kStep) return;
+    const int most = all.size() > 1 ? m.widest() : Model::kStep;
+    if (drafts.empty() || total >= most) return;
     m.draftAll(drafts);
     const DraftCosts c = m.costs();
-    double tokens = (double)all.size(), cost = c.pass + c.many + c.draft + c.check * total;
-    for (; total < Model::kStep; total++) {
+    double tokens = (double)all.size(), peak = 0;
+    std::vector<int> widths(asking.size());
+    auto weigh = [&] {
+        const double rate = tokens / (c.pass + c.many + c.draft + c.check * total + c.tile * ((total - 1) / 16));
+        if (rate <= peak) return;
+        peak = rate;
+        for (size_t i = 0; i < asking.size(); i++) widths[i] = asking[i]->part.T;
+    };
+    weigh();
+    while (total < most) {
         SharedStep* best = nullptr;
         auto chance = [](const SharedStep* x) { return x->draft->chance[x->part.T - 1]; };
-        for (SharedStep* x : asking) if (x->part.T <= x->draft->got && (!best || chance(x) > chance(best))) best = x;
-        if (!best || chance(best) * cost < c.check * tokens) return;
+        for (SharedStep* x : asking) if (x->part.T <= x->draft->got && x->part.T < Model::kStep && (!best || chance(x) > chance(best))) best = x;
+        if (!best) break;
         tokens += chance(best);
-        cost += c.check;
         best->part.T++;
+        total++;
+        weigh();
     }
+    for (size_t i = 0; i < asking.size(); i++) asking[i]->part.T = widths[i];
 }
 
 int SessionCache::Use::step(const int* ids, int T, const int* after, Drafting* draft) {
@@ -132,10 +144,10 @@ int SessionCache::Use::step(const int* ids, int T, const int* after, Drafting* d
     wanted &= relay.share(mine, [&m](const std::vector<SharedStep*>& all) {
         // Together they are too long if a request has begun to write since the first
         // of them was made. Then some drafts are left out.
-        const int most = Model::kStep / (int)all.size();
+        const int widest = all.size() > 1 ? m.widest() : Model::kStep, most = std::min(Model::kStep, widest / (int)all.size());
         int total = 0;
         for (const SharedStep* x : all) total += x->part.T;
-        if (total > Model::kStep) {
+        if (total > widest) {
             total = 0;
             for (SharedStep* x : all) total += x->part.T = std::min(x->part.T, most);
         }

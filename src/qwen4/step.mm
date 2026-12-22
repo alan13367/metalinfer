@@ -1,5 +1,7 @@
-// The step path: passes of up to kStep tokens, used to generate. One token runs
-// on dot-product kernels ("_one"), several on the matrix units ("_multi").
+// The step path: passes of up to kStep tokens of a sequence, used to generate. One token
+// runs on dot-product kernels ("_one"), up to kStep on the matrix units ("_multi"). When
+// several sequences share a pass it can have more, up to kShared: then the matrices and
+// the experts are those of a short chunk of a prompt.
 #include "qwen4/qwen4.h"
 #include "qwen4/internal.h"
 #include <algorithm>
@@ -13,6 +15,16 @@ void Qwen4::encodeMul(Cmd& c, Mul kind, const QMat& w, MBuf x, MBuf y, int T, in
             case kDown: c.run(one.hcDown, {w.w, w.sb, x, y}, {288, 288}, 130, 4); break;
             case kOut: c.run(one.oproj, {w.w, w.sb, x, y}, {2048, 2048}, 256, 2); break;
             case kGdnProj: c.run(one.gdnProj, {w.w, w.sb, x, y, ring, conv}, {at}, rows / 16, 4); break;
+        }
+        return;
+    }
+    if (T > kStep) {
+        switch (kind) {
+            case kProj: encodeTiled(c, qmm.proj, w.w, w.sb, x, y, rows, 2048, rows, T); break;
+            case kHead: encodeTiled(c, qmm.head, w.w, w.sb, x, y, rows, 2048, rows, T); break;
+            case kOut: encodeTiled(c, qmm.oproj, w.w, w.sb, x, y, 2048, 4096, 2048, T); break;
+            case kDown: encodeTiled(c, qmm.hcDown, w.w, w.sb, x, y, 288, 8192, 288, T); break;
+            case kGdnProj: die("no kernel for so many tokens");
         }
         return;
     }
@@ -31,12 +43,28 @@ void Qwen4::encodeHC(Cmd& c, const HcW& h, int T, bool write) {
     encodeMul(c, kDown, h.down, s.nrm, s.dn, T, 288);
     c.barrier();
     if (T == 1) c.run(one.hcUp, {h.up.w, h.up.sb, s.dn, s.nrm, s.mxd}, {}, 2048 / 4 / 4, 4);
-    else c.run(multi.hcUp, {h.up.w, h.up.sb, s.dn, s.nrm, s.mxd}, {T}, 2048 / 4 / 4, 4);
+    else for (int t = 0; t < T; t += 16) {
+        const bool few = T - t <= kStep;
+        c.run(few ? multi.hcUp : sharedUp, {h.up.w, h.up.sb, s.dn.at((size_t)t * 288 * F), s.nrm.at((size_t)t * 8192 * F), s.mxd.at((size_t)t * 2048 * F)},
+              {std::min(16, T - t)}, 2048 / 4 / 4, 4);
+    }
     c.barrier();
 }
 
 /// Mixture of experts: s.mxd to the branch output s.br.
-void Qwen4::encodeMoe(Cmd& c, const MoeW& m, int T) {
+void Qwen4::encodeMoe(Cmd& c, int li, int T) {
+    const MoeW& m = layers[li].moe;
+    // Few tokens share an expert, so the tiles of 8 tokens of a prompt would be mostly empty.
+    auto experts = [&] {
+        c.run(multi.glu, {m.glu.w, m.glu.sb, s.mxd, s.act, s.slot}, {}, (size_t)T * 8 * 64, 4);
+        if (T > kStep) encodeTiled(c, qmm.sdown, m.sdown.w, m.sdown.sb, s.sact, s.shd, 2048, 512, 2048, T);
+        else c.run(sharedDown, {m.sdown.w, m.sdown.sb, s.sact, s.shd}, {T}, 32, 4);
+        c.barrier();
+        c.run(multi.moeDown, {m.down.w, m.down.sb, s.act, s.xout, s.slot}, {}, (size_t)T * 8 * 32, 4);
+        c.barrier();
+        c.bind(pf.moeSum, {s.xout, s.inv, s.sc, s.shd, s.sg, s.br}, {});
+        c.threads(pf.moeSum, 512, T, 256);
+    };
     c.run(pf.dot, {m.sgate.w, m.sgate.sb, s.mxd, s.sg}, {}, T, 1);
     if (T == 1) {
         c.run(one.router, {m.router, s.mxd, s.rl}, {}, 32, 4);
@@ -47,19 +75,22 @@ void Qwen4::encodeMoe(Cmd& c, const MoeW& m, int T) {
         c.run(one.glu, {m.glu.w, m.glu.sb, s.mxd, s.act, s.idx}, {}, 128, 4);
         c.barrier();
         c.run(one.moeDown, {m.down.w, m.down.sb, m.sdown.w, m.sdown.sb, s.act, s.sact, s.idx, s.sc, s.sg, s.br}, {}, 128, 4);
+    } else if (T > kStep) {
+        encodeTiled(c, qmm.router, m.router, m.router, s.mxd, s.rl, 256, 2048, 256, T);
+        encodeTiled(c, qmm.sglu, m.sglu.w, m.sglu.sb, s.mxd, s.sg2, 1024, 2048, 1024, T);
+        c.barrier();
+        c.bind(pf.glu, {s.sg2, s.sact}, {});
+        c.threads(pf.glu, (size_t)T * 512, 1, 256);
+        c.run(multi.topk, {s.rl, s.slot, s.inv, s.sc}, {T}, 1, T);
+        c.barrier();
+        experts();
     } else {
         c.run(multi.router, {m.router, m.router, s.mxd, s.rl, s.mxd, s.mxd}, {256, 256, T, 0}, 32, 8);
         c.run(multi.sglu, {m.sglu.w, m.sglu.sb, s.mxd, s.sact}, {T}, 128, 4);
         c.barrier();
         c.run(multi.topk, {s.rl, s.slot, s.inv, s.sc}, {T}, 1, T);
         c.barrier();
-        c.run(multi.glu, {m.glu.w, m.glu.sb, s.mxd, s.act, s.slot}, {}, (size_t)T * 8 * 64, 4);
-        c.run(sharedDown, {m.sdown.w, m.sdown.sb, s.sact, s.shd}, {T}, 32, 4);
-        c.barrier();
-        c.run(multi.moeDown, {m.down.w, m.down.sb, s.act, s.xout, s.slot}, {}, (size_t)T * 8 * 32, 4);
-        c.barrier();
-        c.bind(pf.moeSum, {s.xout, s.inv, s.sc, s.shd, s.sg, s.br}, {});
-        c.threads(pf.moeSum, 512, T, 256);
+        experts();
     }
     c.barrier();
 }
@@ -153,12 +184,20 @@ void Qwen4::encodeLayer(Cmd& c, int li, int T, const Spans& spans, bool write) {
     }
     c.barrier();
     encodeHC(c, L.mhc, T, true);
-    encodeMoe(c, L.moe, T);
+    encodeMoe(c, li, T);
 }
 
-void Qwen4::encodeStep(Cmd& c, const Inputs& from, int T, const Spans& spans, bool allLogits) {
+/// `early`: cuts the pass before the first layer that needs the n-gram rows, so that the
+/// GPU can work while they are read.
+void Qwen4::encodeStep(Cmd& c, const Inputs& from, int T, const Spans& spans, bool allLogits, bool early) {
     encodeInputs(c, from, T, spans);
-    for (int li = 0; li < cfg.nLayers; li++) encodeLayer(c, li, T, spans, li > 0);
+    for (int li = 0; li < cfg.nLayers; li++) {
+        if (layers[li].ple.on) {
+            if (early) c.cut();
+            encodeRows(c, from, T);
+        }
+        encodeLayer(c, li, T, spans, li > 0);
+    }
     encodeHC(c, mixer, T, true);
     if (allLogits) encodeMul(c, kHead, lmHead, s.mxd, s.logits, T, cfg.vocab);
     else encodeMul(c, kHead, lmHead, s.mxd.at((size_t)(T - 1) * 2048 * F), s.logits, 1, cfg.vocab);
@@ -194,13 +233,22 @@ void Qwen4::take(const int* ids, int T) {
     seq->cut(pos);
     seq->append(ids, T);
     seq->place(pos, pos + T + kStep);   // and those of the drafts after it
-    readInputs(me().in, pos, T);
+    readIds(me().in, pos, T);
     setPassArgs();
     me().stepT = T;
 }
 
-void Qwen4::run(Cmd c, int T, const std::function<void()>& encode) {
+void Qwen4::run(Cmd c, int T, const std::function<void()>& rows, const std::function<void()>& encode) {
     const double t0 = nowSec();
+    c.start();
+    try {
+        rows();
+    } catch (...) {
+        // Half of the pass has run, so it cannot be used again. The caller drops the sequences.
+        [c.parts.back() waitUntilCompleted];
+        dropAhead();
+        throw;
+    }
     c.commitSignal();
     encode();
     // Timers fire late by up to a few ms, so the sleep length adapts: back off
@@ -223,22 +271,21 @@ void Qwen4::step(const int* ids, int T, const int* after) {
         a.limit = pos + 128;
         a.cmd = Cmd();
         a.cmd.begin();
-        encodeStep(a.cmd, me().in, T, {spanOf(on, 0, T, a.limit)}, true);
+        encodeStep(a.cmd, me().in, T, {spanOf(on, 0, T, a.limit)}, true, true);
         a.cmd.finish();
     };
     if (pos + T > a.limit) encode();
-    run(a.cmd, T, encode);
+    run(a.cmd, T, [&] { readRows(me().in, pos, T); }, encode);
 }
 
 void Qwen4::stepAll(const std::vector<Part>& parts) {
     const int was = on;
     int T = 0;
     for (const Part& p : parts) {
-        check(!p.after && T + p.T <= kStep, "too many tokens for a shared pass");
+        check(!p.after && T + p.T <= kShared, "too many tokens for a shared pass");
         use(p.lane);
         take(p.ids, p.T);
         memcpy((int*)mixed.ids.host() + T, me().in.ids.host(), p.T * sizeof(int));
-        memcpy((char*)mixed.rows.host() + (size_t)T * 16 * 80, me().in.rows.host(), (size_t)p.T * 16 * 80);
         T += p.T;
     }
     // Not before: a cache that had to grow has dropped it.
@@ -257,11 +304,21 @@ void Qwen4::stepAll(const std::vector<Part>& parts) {
             first += p.T;
         }
         together.cmd.begin();
-        encodeStep(together.cmd, mixed, T, spans, true);
+        encodeStep(together.cmd, mixed, T, spans, true, true);
         together.cmd.finish();
     };
     if (!fits) encode();
-    run(together.cmd, T, encode);
+    auto rows = [&] {
+        size_t first = 0;
+        for (const Part& p : parts) {
+            use(p.lane);
+            readRows(me().in, pos, p.T);
+            memcpy((char*)mixed.rows.host() + first * 16 * 80, me().in.rows.host(), (size_t)p.T * 16 * 80);
+            first += p.T;
+        }
+        use(was);
+    };
+    run(together.cmd, T, rows, encode);
 }
 
 void Qwen4::commit(int accepted, const int* path) {

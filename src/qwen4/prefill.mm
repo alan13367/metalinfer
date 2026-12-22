@@ -38,8 +38,9 @@ void Qwen4::encodePle(Cmd& c, int li, int T, int at, bool write) {
     c.barrier();
 }
 
-/// Attention between its two matrices: from s.p to s.gy.
-void Qwen4::encodeMixer(Cmd& c, int li, int T, int at) {
+/// Attention between its two matrices: from s.p to s.gy. `hold`: linear attention leaves
+/// the update of the last token to the next pass.
+void Qwen4::encodeMixer(Cmd& c, int li, int T, int at, bool hold) {
     const LayerW& L = layers[li];
     if (L.full) encodeAttn(c, li, {on, 0, T, at, at + T, {}});
     else {
@@ -47,8 +48,8 @@ void Qwen4::encodeMixer(Cmd& c, int li, int T, int at) {
         c.threads(pf.conv, 8192, T, 256);
         c.barrier();
         c.bind(pf.ring, {s.p, me().gdnRing[li]}, {at, T});
-        c.threads(pf.ring, 8192, 3, 256);
-        c.run(pf.gdn, {s.qkv, s.p, me().gdnState[li], L.gdn.aExp, L.gdn.dt, s.gy}, {T}, 32, 16);
+        c.threads(pf.ring, 8192, 4, 256);
+        c.run(pf.gdn, {s.qkv, s.p, me().gdnState[li], L.gdn.aExp, L.gdn.dt, s.gy, me().gdnReplay[li]}, {T, hold, me().replaySlot}, 32, 16);
         c.barrier();
         c.run(pf.gnorm, {s.gy, s.p, L.gdn.normW}, {}, (size_t)T * 8, 4);
     }
@@ -97,10 +98,11 @@ void Qwen4::encodeChunk(Cmd& c, int li, int T, int at, bool write) {
     encodeTap(c, li, 0, T, T);
     encodeTiled(c, qmm.proj, proj.w, proj.sb, s.mxd, s.p, proj.M, 2048, proj.M, T);
     c.barrier();
-    encodeMixer(c, li, T, at);
+    encodeMixer(c, li, T, at, holdLast && li < cfg.nLayers);
     encodeTiled(c, qmm.oproj, out.w, out.sb, s.gy, s.br, 2048, 4096, 2048, T);
     c.barrier();
     encodeChunkHC(c, L.mhc, T, true);
+    if (T <= kShared) return encodeMoe(c, li, T);
     const MoeW& m = L.moe;
     encodeTiled(c, qmm.router, m.router, m.router, s.mxd, s.rl, 256, 2048, 256, T);
     encodeTiled(c, qmm.sglu, m.sglu.w, m.sglu.sb, s.mxd, s.sg2, 1024, 2048, 1024, T);
@@ -136,9 +138,13 @@ bool Qwen4::prefill(const int* ids, int n, const PrefillHooks* hooks, const std:
     for (int p = pos; p < end; p = ends.back()) {
         // A long prompt starts with a smaller chunk: nothing runs while its inputs are read.
         int e = std::min(p + (p == pos && n > chunk ? kGpuChunk : chunk), end);
-        if (hooks) for (int m : hooks->marks) if (m > p && m < e) e = m;
+        if (hooks) for (int m : hooks->marks) if (m > p && m < e && !(m == end - 1 && end - p > kStep)) e = m;
         ends.push_back(e);
     }
+    // The state before the last token is worth keeping, but not a pass of its own: the last
+    // chunk leaves its update to the next pass, as those of a step.
+    const bool hold = hooks && std::count(hooks->marks.begin(), hooks->marks.end(), end - 1);
+    struct Release { bool& held; ~Release() { held = false; } } release{holdLast};
     // One chunk runs on the GPU, the next is queued behind it, and the inputs
     // of the one after that are being read.
     Cmd running;
@@ -150,8 +156,9 @@ bool Qwen4::prefill(const int* ids, int n, const PrefillHooks* hooks, const std:
     };
     std::future<void> reading;
     auto start = [&](size_t i, int first) {
-        if (i < ends.size() && ends[i] - first > kStep)
-            reading = std::async(std::launch::async, [this, i, first, T = ends[i] - first] { readInputs(in[i % 3], first, T); });
+        if (i >= ends.size() || ends[i] - first <= kStep) return;
+        readIds(in[i % 3], first, ends[i] - first);
+        reading = std::async(std::launch::async, [this, i, first, T = ends[i] - first] { readRows(in[i % 3], first, T); });
     };
     try {
         start(0, pos);
@@ -175,14 +182,24 @@ bool Qwen4::prefill(const int* ids, int n, const PrefillHooks* hooks, const std:
                 encodeSettle(c);
                 start(i + 1, ends[i]);
             } else {
-                reading.get();
-                start(i + 1, ends[i]);
+                const bool share = T >= kMinShared && offload.ready();
+                auto rows = [&] {
+                    reading.get();
+                    start(i + 1, ends[i]);
+                    encodeRows(c, in[i % 3], T);
+                };
                 c.begin();
                 encodeSettle(c);
+                holdLast = last && hold;
                 encodeInputs(c, in[i % 3], T, {{on, 0, T, pos, pos + T, {}}});
-                const bool share = T >= kMinShared && offload.ready();
-                if (share) encodeShared(c, T);
-                else for (int li = 0; li < cfg.nLayers; li++) {
+                if (share) {
+                    rows();
+                    encodeShared(c, T);
+                } else for (int li = 0; li < cfg.nLayers; li++) {
+                    if (layers[li].ple.on) {   // the GPU works while they are read
+                        c.split();
+                        rows();
+                    }
                     encodeChunk(c, li, T, pos, li > 0);
                     if (li % 8 == 7) c.split();   // let the GPU start early
                 }
@@ -199,9 +216,11 @@ bool Qwen4::prefill(const int* ids, int n, const PrefillHooks* hooks, const std:
             if (pairs) encodeMtp(c, s.x, (T <= kStep ? me().in : in[i % 3]).ids.at(sizeof(int)), pairs, pos, false);
             me().mtpPos = pos + pairs;
             if (hooks && hooks->snapshot) {
-                MBuf blob = hooks->snapshot(ends[i]);
-                if (blob.valid()) encodeState(c, blob, ends[i], true);
+                const int at = ends[i] - holdLast;
+                MBuf blob = hooks->snapshot(at);
+                if (blob.valid()) encodeState(c, blob, at, true);
             }
+            if (holdLast) me().replays = 1;
             c.commit();
             newest = c.cb;
             if (busy) {

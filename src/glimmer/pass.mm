@@ -240,8 +240,8 @@ void Glimmer::draftAll(const std::vector<Drafting*>& all) {
         par.push_back(live[on].par);
     }
     use(was);
-    auto rows = [this](Cmd& c, MBuf ids, MBuf x) { c.run(ps.embed, {embed.w, embed.sb, ids, x}, {embed.bits, 0}, DFlash::kBlock, 4); };
-    auto head = [this](Cmd& c, MBuf in, MBuf sums, MBuf logits) { ops.run(c, lmHead, in, sums, logits, nVocab, DFlash::kBlock); };
+    auto rows = [this](Cmd& c, MBuf ids, MBuf x, int n) { c.run(ps.embed, {embed.w, embed.sb, ids, x}, {embed.bits, 0}, n, 4); };
+    auto head = [this](Cmd& c, MBuf in, MBuf sums, MBuf logits, int n) { ops.run(c, lmHead, in, sums, logits, nVocab, n); };
     drafter.draft(all, par, {rows, head, s.x, s.in, s.inSums, s.p, s.act, s.actSums, s.q, s.y, s.ySums, s.br});
     times.draft += nowSec() - t0;
 }

@@ -29,12 +29,13 @@ void DFlash::allocState(int chunk, int ring) {
     s.line = al(chunk * sizeof(int));
     for (int i = 0; i < chunk; i++) ((int*)s.line.host())[i] = i;
     use(0);
-    s.ids = al(kBlock * sizeof(int));
-    s.dyn = al((size_t)kBlock * of.hidden / 4 * F);
-    s.in2 = al((size_t)kBlock * of.hidden * kHalf);
-    s.sums2 = al((size_t)kBlock * of.hidden / 64 * F);
-    s.logits = al((size_t)kBlock * columns() * F);
-    s.rank = al((size_t)kBlock * kRank * F);
+    const size_t n = of.places;
+    s.ids = al(n * sizeof(int));
+    s.dyn = al(n * of.hidden / 4 * F);
+    s.in2 = al(n * of.hidden * kHalf);
+    s.sums2 = al(n * of.hidden / 64 * F);
+    s.logits = al(n * columns() * F);
+    s.rank = al(n * kRank * F);
 }
 
 void DFlash::use(int lane) {
@@ -112,12 +113,11 @@ void DFlash::encodeContext(Cmd& c, int T, const std::vector<Span>& spans, MBuf f
 }
 
 void DFlash::encode(Cmd& c, const std::vector<int>& lanes, const std::vector<MBuf>& par, const Shared& m) {
-    constexpr int T = kBlock;
-    const int rows = rowsOf((int)lanes.size());
+    const int rows = rowsOf((int)lanes.size()), T = std::max(kBlock, rows * (int)lanes.size());
     int starts = 0;
-    for (int t = 0; t < T; t += rows) starts |= 1 << t;
+    for (int t = 0; t < T; t += rows) starts |= int(1u << t);
     const int hidden = of.hidden, heads = of.heads * kHeadDim, kv = of.kv * kHeadDim, stride = heads + 2 * kv, dyn = hidden / 4;
-    m.embed(c, s.ids, m.x);
+    m.embed(c, s.ids, m.x, T);
     c.barrier();
     c.run(ps.norm, {m.x, m.x, w.norm, w.layers[0].preAttn, m.in, m.sums}, {0}, T, 4);
     c.barrier();
@@ -136,22 +136,27 @@ void DFlash::encode(Cmd& c, const std::vector<int>& lanes, const std::vector<MBu
     };
     for (int i = 0; i < kLayers; i++) {
         const Layer& L = w.layers[i];
-        // For each lane, with its part of the rows.
+        // For each lane, with the tile of kBlock rows that has its own, and where they are in it.
         auto each = [&](auto f) {
             const size_t ring = (size_t)i * nRing * vec();
-            for (size_t n = 0; n < lanes.size(); n++) f(live[lanes[n]].ringK.at(ring), live[lanes[n]].ringV.at(ring), par[n], (int)n * rows);
+            for (size_t n = 0; n < lanes.size(); n++) {
+                const int at = (int)n * rows;
+                f(live[lanes[n]].ringK.at(ring), live[lanes[n]].ringV.at(ring), par[n], (size_t)(at / kBlock * kBlock), at % kBlock);
+            }
         };
         enter(L.attnConv, L.attnBase);
         ops.run(c, L.q, s.in2, s.sums2, m.p, stride, T);
         ops.run(c, L.k, s.in2, s.sums2, m.p.at(heads * F), stride, T);
         ops.run(c, L.v, s.in2, s.sums2, m.p.at((size_t)(heads + kv) * F), stride, T);
         c.barrier();
-        each([&](MBuf k, MBuf v, MBuf at, int first) {
-            c.run(ps.prep, {m.p, w.ropeFreq, L.qn, w.kn.at((size_t)i * kHeadDim * F), m.q, k, v}, {at, nRing - 1, first, rows}, T * (of.heads + of.kv) / 4, 4);
+        each([&](MBuf k, MBuf v, MBuf at, size_t tile, int first) {
+            c.run(ps.prep, {m.p.at(tile * stride * F), w.ropeFreq, L.qn, w.kn.at((size_t)i * kHeadDim * F), m.q.at(tile * heads * kHalf), k, v},
+                  {at, nRing - 1, first, rows}, kBlock * (of.heads + of.kv) / 4, 4);
         });
         c.barrier();
-        each([&](MBuf k, MBuf v, MBuf at, int first) {
-            c.run(ps.attn, {m.q, k, v, m.p, m.y, m.ySums}, {at, kWindow - 1, nRing - 1, first, rows}, T * of.heads / 8, 4);
+        each([&](MBuf k, MBuf v, MBuf at, size_t tile, int first) {
+            c.run(ps.attn, {m.q.at(tile * heads * kHalf), k, v, m.p, m.y.at(tile * heads * kHalf), m.ySums.at(tile * heads / 64 * F)},
+                  {at, kWindow - 1, nRing - 1, first, rows}, kBlock * of.heads / 8, 4);
         });
         c.barrier();
         ops.run(c, L.o, m.y, m.ySums, m.br, hidden, T);
@@ -165,8 +170,8 @@ void DFlash::encode(Cmd& c, const std::vector<int>& lanes, const std::vector<MBu
         ops.run(c, L.down, m.act, m.actSums, m.br, hidden, T);
         leave(L.mlpBase, i + 1 < kLayers ? w.layers[i + 1].preAttn : w.norm, true);
     }
-    m.head(c, m.in, m.sums, s.logits);
-    c.run(ps.rank, {w.hiddenRank, m.in, s.rank}, {}, kRank, 8);
+    m.head(c, m.in, m.sums, s.logits, T);
+    c.run(ps.rank, {w.hiddenRank, m.in, s.rank}, {}, (size_t)kRank * T / 8, 8);
 }
 
 /// The n largest of V values, V a multiple of 64.
@@ -260,7 +265,7 @@ void DFlash::draft(const std::vector<Drafting*>& all, const std::vector<MBuf>& p
     };
     if (aheadOf != lanes) prepare();
     int* ids = (int*)s.ids.host();
-    std::fill(ids, ids + kBlock, mask);
+    std::fill(ids, ids + of.places, mask);
     for (size_t i = 0; i < all.size(); i++) ids[i * rows] = all[i]->next;
     Cmd c = ahead;
     const double t0 = nowSec();
