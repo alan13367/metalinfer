@@ -33,7 +33,13 @@ make install          # to ~/.local/bin; PREFIX=/usr/local make install for anot
 metalinfer chat
 ```
 
-Muse Glimmer needs a second, small model to generate fast, DFlash-2 with 4 bits in MLX format:
+A second, small model drafts tokens for the large one, which makes generation faster. For Qwen4 it is optional, 0.8 GB:
+
+```sh
+hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ~/Models/RadixArk/Qwen4-35B-A3B-Dflash2
+```
+
+Muse Glimmer needs one to generate fast, with 4 bits in MLX format:
 
 ```sh
 hf download mlx-community/Muse-Glimmer-1.5-30B-oQ4e --local-dir ~/Models/mlx-community/Muse-Glimmer-1.5-30B-oQ4e
@@ -41,7 +47,7 @@ hf download kaisers/Muse-Glimmer-1.5-30B-DFlash2-MLX-4bit --local-dir ~/Models/k
 metalinfer chat --model glimmer
 ```
 
-The draft model is found by itself, wherever models are looked for; `metalinfer models` shows it, and `--draft-model DIR` names another one. Without it everything works, only slower.
+The draft model is found by itself, wherever models are looked for; `metalinfer models` shows it, and `--draft-model DIR` names another one. Without it everything works, only slower. The one for Qwen4 also fits its finetunes.
 
 The binary is self-contained, so you can delete the repository afterwards. To uninstall, run `make uninstall`, or `metalinfer service stop` and delete the binary.
 
@@ -112,11 +118,20 @@ Measured on an M4 Max (32-core GPU, 36 GB).
 
 ### Qwen4-35B-A3B
 
+Generation through the server, 300 tokens each, one greedy and two sampled runs:
+
+| | With the draft model | Without it |
+|---|---|---|
+| Rewriting an existing file | 353–361 tok/s | 357–365 tok/s |
+| New code | 239–267 tok/s | 191–209 tok/s |
+| Reviewing code | 146–158 tok/s | 133–169 tok/s |
+| Reasoning about code | 133–149 tok/s | 113–143 tok/s |
+| Short chats | 128–158 tok/s | 128–160 tok/s |
+
+The rest was measured without the draft model:
+
 | | |
 |---|---|
-| Generation, rewriting an existing file | 328 tok/s |
-| Generation, new code | 181–201 tok/s |
-| Generation, short chats | 106–127 tok/s |
 | Generation, 256k tokens of context | 100–116 tok/s |
 | Generation without speculative decoding | 80–87 tok/s |
 | Prompt processing, 2k to 8k tokens | 1,360–1,750 tok/s |
@@ -124,6 +139,8 @@ Measured on an M4 Max (32-core GPU, 36 GB).
 | Prompt processing, 255,611 tokens | 1,442 tok/s (2 min 57 s) |
 | Next turn after a 256k-token prompt | first token in 0.35 s |
 | Looking at a new image of 256 / 616 / 1,508 / 2,040 tokens | 0.2 / 0.4 / 1.3 / 2.1 s |
+
+With the draft model, prompts of 2,700 to 22,700 tokens are read about 4 to 5% faster, and the server took 24 instead of 26 GB.
 
 The time for an image comes on top of processing its tokens like any others. It is only needed once: later turns of the conversation find the image in the cache.
 

@@ -1,6 +1,7 @@
 #pragma once
-#include "glimmer/drafter.h"
+#include "glimmer/shapes.h"
 #include "glimmer/vision.h"
+#include "model/dflash.h"
 #include "model/model.h"
 #include "model/weights.h"
 #include <vector>
@@ -26,7 +27,9 @@ public:
     void step(const int* ids, int T, const int* after) override;
     void stepAll(const std::vector<Part>& parts) override;
     void commit(int accepted, const int* path) override;
-    int draft(int next, int* out, int k, const Dice& dice, int place, int* after) override;
+    int draft(int next, int* out, int k, const Dice& dice, int place, int* after, double* chance) override;
+    void draftAll(const std::vector<Drafting*>& all) override;
+    using Model::draft;
     float* logits(int t = 0) const override { return (float*)s.logits.host() + (size_t)t * nVocab; }
     /// Two to eight tokens take the same time, in a draft as well.
     DraftCosts costs() const override { return {.pass = 49, .many = 13, .check = 0.1, .draft = 9, .token = 0, .depth = speculate ? 7 : -1}; }
@@ -47,7 +50,7 @@ private:
     MBuf finalNorm, ropeFreq;
     double ropeTheta = 0;
     bool speculate = false;
-    GlimmerDrafter drafter;
+    DFlash drafter;
     GlimmerVision vision;
     DenseOps ops;
 
@@ -55,7 +58,7 @@ private:
         MBuf x, in, inSums, p, act, actSums, q, y, ySums, br, logits;
         MBuf ids, stepIds, line;   // line: the depths of a chunk
     } s;
-    struct Pipes { Pipe embed, norm, act, prep, attnStep, attnMany, tap, limit, image; } ps;
+    struct Pipes { Pipe embed, norm, act, prep, attnStep, attnMany, limit, image; } ps;
 
     struct Ahead { Cmd cmd; bool ready = false; };
     /// The live state of a lane.
@@ -76,7 +79,7 @@ private:
     /// One pass: embeds T tokens from `ids`, and runs all layers. logits: of how
     /// many tokens at the end. `images`: those of the whole sequence, if any are
     /// among the tokens.
-    typedef std::vector<GlimmerDrafter::Span> Spans;
+    typedef std::vector<DFlash::Span> Spans;
     void encodePass(Cmd& c, MBuf ids, int T, const Spans& spans, int logits, const std::vector<ImageSpan>& images = {});
     /// Computes the embeddings of the pictures up to `end` that are not ready.
     /// False if a hook stopped it.
@@ -85,7 +88,7 @@ private:
     /// last layer unless its logits are wanted.
     void encodeLayer(Cmd& c, int li, int T, const Spans& spans, bool cacheOnly);
     /// T tokens of a lane as part of a step, from place `first` on.
-    GlimmerDrafter::Span spanOf(int lane, int first, int T) const { return {lane, first, T, live[lane].par, live[lane].depth}; }
+    DFlash::Span spanOf(int lane, int first, int T) const { return {lane, first, T, live[lane].par, live[lane].depth}; }
     void enterLane() override;
     /// Takes the tokens of a step into the sequence of the lane in use.
     void take(const int* ids, int T, const int* after);

@@ -1,11 +1,44 @@
-// The MTP head, which drafts tokens for speculative decoding.
+// The two sources of drafts for speculative decoding: a draft model, if there is
+// one, or else the MTP head of the checkpoint.
 //
-// It sees the sequence as pairs (final hidden streams at p, token at p + 1).
+// The head sees the sequence as pairs (final hidden streams at p, token at p + 1).
 // Passes file their hidden streams in a ring; the head catches up with all
 // pairs since mtpPos when it is needed.
 #include "qwen4/qwen4.h"
 #include "qwen4/internal.h"
 #include <algorithm>
+
+void Qwen4::encodeTap(Cmd& c, int li, int first, int T, int all) {
+    const int slot = flash && li < cfg.nLayers ? drafter.tapAfter(li - 1) : -1, from = std::max(first, flashFirst(all));
+    if (slot >= 0 && from < first + T) drafter.encodeTap(c, s.mxd.at((size_t)(from - first) * 2048 * F), slot, from - flashFirst(all), first + T - from);
+}
+
+/// Turns what encodeTap() kept of a pass of `all` tokens into the draft model's context.
+void Qwen4::encodeFlash(Cmd& c, const Spans& spans, int all) {
+    if (!flash) return;
+    std::vector<DFlash::Span> own;
+    if (all > kStep) {
+        const Span& n = spans[0];
+        own.push_back({n.lane, 0, all - flashFirst(all), n.at.v + flashFirst(all), drafter.line()});
+    } else for (const Span& n : spans) own.push_back({n.lane, n.first, n.T, n.at, drafter.line()});
+    drafter.encodeContext(c, all - flashFirst(all), own, s.br, s.nrm, s.dn, s.p);
+}
+
+void Qwen4::draftAll(const std::vector<Drafting*>& all) {
+    check(flash, "there is no draft model");
+    const double t0 = nowSec();
+    const int was = on;
+    std::vector<MBuf> par;
+    for (const Drafting* d : all) {
+        check(d->next >= 0 && d->next < embed.M, "token id out of range");
+        use(d->lane);
+        *(int*)me().par.host() = pos;
+        par.push_back(me().par);
+    }
+    use(was);
+    drafter.draft(all, par, drafting);
+    times.draft += nowSec() - t0;
+}
 
 /// Files the hidden streams of the T tokens at `at`.
 void Qwen4::encodeHidden(Cmd& c, MBuf x, MBuf hidden, Arg at, int T) {
@@ -64,7 +97,12 @@ int Qwen4::encodeCatchUp(Cmd& c, int next, bool logits) {
     return n;
 }
 
-int Qwen4::draft(int next, int* out, int k, const Dice&, int, int*) {
+int Qwen4::draft(int next, int* out, int k, const Dice& dice, int place, int*, double* chance) {
+    if (flash && k > 0) {
+        Drafting d{on, next, k, &dice, place, out, nullptr, chance};
+        draftAll({&d});
+        return d.got;
+    }
     if (!speculate || me().mtpPos >= pos || k < 1) return 0;
     const double t0 = nowSec();
     check(next >= 0 && next < embed.M, "token id out of range");

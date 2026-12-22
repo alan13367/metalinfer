@@ -81,6 +81,23 @@ int main() {
     EXPECT_EQ(findDraft(large), (home / "Models/c/B-Draft").string());
     EXPECT_EQ(findDraft(models[0].path), "");
     EXPECT_EQ((int)findModels().size(), 4);   // draft models do not run by themselves
+
+    // The one for Qwen4 is plain bf16 and does not say how many layers its model has.
+    const std::string moe = (home / "Models/a/Whole-Qwen4").string();
+    fakeModel(moe, R"({"model_type":"qwen4_moe","quantization":{"bits":4,"language_model.lm_head":{"bits":6}},)"
+                   R"("text_config":{"hidden_size":2048,"vocab_size":248320,"num_hidden_layers":40}})");
+    auto small = [](const std::string& causal, int last) {
+        return R"({"architectures":["DFlash2DraftModel"],"hidden_size":2048,"vocab_size":248320,"intermediate_size":6144,"is_causal":)" + causal +
+               R"(,"num_attention_heads":16,"num_key_value_heads":2,"head_dim":128,"num_target_layers":null,"dflash_config":{"block_size":8,)"
+               R"("conv_kernel_size":2,"conv_group_size":16,"selector_rank":256,"selector_top_k":16,"target_layer_ids":[19,)" + std::to_string(last) + "]}}";
+    };
+    EXPECT_EQ(findDraft(moe), "");
+    fakeModel(home / "Models/c/C-Draft", small("false", 35));
+    fakeModel(home / "Models/c/D-Draft", small("true", 39));   // for a deeper model
+    EXPECT_EQ(findDraft(moe), "");
+    fakeModel(home / "Models/c/E-Draft", small("true", 35));
+    EXPECT_EQ(findDraft(moe), (home / "Models/c/E-Draft").string());
+    EXPECT_EQ(findDraft(large), (home / "Models/c/B-Draft").string());
     fs::remove_all(home / "Models/c");
 
     // Settings saved under the engine's old name still count, until new ones are saved.

@@ -38,9 +38,10 @@ static GenResult answer(Model& m, SessionCache& cache, SessionCache::Use& use, c
         if (left < 1 || res.stopped) break;
         int ids[Model::kStep] = {next}, after[Model::kStep] = {}, path[Model::kStep] = {};
         const auto room = use.room();
-        int k = drafter.propose(ids + 1, after + 1, std::min(room.tokens, left) - 1, room.sharers);
-        const int first = use.step(ids, 1 + k, m.branches() ? after : nullptr);
-        if (use.ran && use.ran <= k) drafter.cut(k = use.ran - 1);
+        Drafting later;
+        int k = drafter.propose(ids + 1, after + 1, std::min(room.tokens, left) - 1, room.sharers, &later, std::min(Model::kStep, left) - 1);
+        const int first = use.step(ids, 1 + k, m.branches() ? after : nullptr, later.most ? &later : nullptr);
+        if (use.ran && use.ran != 1 + k) drafter.ran(k = use.ran - 1);
         int n = 1;
         for (int at = 0;;) {   // from each right token to the draft after it that is right, too
             next = sampleToken(m.logits(first + at), V, dice, (int)res.ids.size());

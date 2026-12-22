@@ -217,6 +217,7 @@ void Qwen4::encodeShared(Cmd& c, int T) {
     // More parts keep the GPU busier, but its kernels like large ones.
     const int tileCount = (T + kAneTokens - 1) / kAneTokens, parts = T <= 1024 ? 2 : T <= 2048 ? 3 : kParts;
     const Scratch whole = s;
+    const int all = T;
     struct Part { int first, n; Scratch s; uint64_t job; };   // job: its last one for the Neural Engine
     std::vector<Part> part;
     for (int i = 0; i < parts; i++) {
@@ -269,6 +270,7 @@ void Qwen4::encodeShared(Cmd& c, int T) {
         }
         norm(L.ahc);
         encodeChunkMix(c, L.ahc, T);
+        encodeTap(c, li, p.first, T, all);
         tiles(p, [&](Offload::Tile& b, int t, int count) {
             put(s.mxd, 2048, b.input, t, count);
             for (int k = 0; k < 4; k++) {

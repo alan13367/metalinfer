@@ -13,7 +13,7 @@ void Glimmer::encodeLayer(Cmd& c, int li, int T, const Spans& spans, bool cacheO
     c.run(ps.norm, {s.x, s.br, before, L.preAttn, s.in, s.inSums}, {li ? 2 : 0}, T, 4);
     c.barrier();
     const int tap = speculate ? drafter.tapAfter(li - 1) : -1;
-    if (tap >= 0) c.run(ps.tap, {s.x, drafter.taps, drafter.tapSums}, {tap}, (size_t)T * 13, 4);
+    if (tap >= 0) drafter.encodeTap(c, s.x, tap, 0, T);
     if (!cacheOnly) {   // else the queries are leftovers, which nobody reads
         ops.run(c, L.q, s.in, s.inSums, s.p, kProj, T);
         ops.run(c, L.gate, s.in, s.inSums, s.p.at(kQ * F), kProj, T);
@@ -73,7 +73,7 @@ void Glimmer::encodePass(Cmd& c, MBuf ids, int T, const Spans& spans, int wanted
         c.threads(ps.limit, nVocab / 4, wanted, 256);
         c.barrier();
     }
-    if (speculate) drafter.encodeContext(c, T, spans, s.br, s.in, s.inSums, s.p, ropeFreq);
+    if (speculate) drafter.encodeContext(c, T, spans, s.br, s.in, s.inSums, s.p);
 }
 
 bool Glimmer::look(const std::vector<ImageSpan>& images, int end, const PrefillHooks* hooks) {
@@ -223,13 +223,27 @@ void Glimmer::commit(int accepted, const int* path) {
     live[on].stepT = 0;
 }
 
-int Glimmer::draft(int next, int* out, int k, const Dice& dice, int place, int* after) {
+int Glimmer::draft(int next, int* out, int k, const Dice& dice, int place, int* after, double* chance) {
     if (!speculate || k < 1) return 0;
+    Drafting d{on, next, k, &dice, place, out, after, chance};
+    draftAll({&d});
+    return d.got;
+}
+
+void Glimmer::draftAll(const std::vector<Drafting*>& all) {
     const double t0 = nowSec();
-    setPos();
-    k = drafter.draft(next, out, after, k, dice, place, {embed, lmHead, s.x, s.in, s.inSums, s.p, s.act, s.actSums, s.q, s.y, s.ySums, s.br, ropeFreq, live[on].par});
+    const int was = on;
+    std::vector<MBuf> par;
+    for (const Drafting* d : all) {
+        use(d->lane);
+        setPos();
+        par.push_back(live[on].par);
+    }
+    use(was);
+    auto rows = [this](Cmd& c, MBuf ids, MBuf x) { c.run(ps.embed, {embed.w, embed.sb, ids, x}, {embed.bits, 0}, DFlash::kBlock, 4); };
+    auto head = [this](Cmd& c, MBuf in, MBuf sums, MBuf logits) { ops.run(c, lmHead, in, sums, logits, nVocab, DFlash::kBlock); };
+    drafter.draft(all, par, {rows, head, s.x, s.in, s.inSums, s.p, s.act, s.actSums, s.q, s.y, s.ySums, s.br});
     times.draft += nowSec() - t0;
-    return k;
 }
 
 void Glimmer::profile(int T, int ctx) {
@@ -269,6 +283,6 @@ void Glimmer::profile(int T, int ctx) {
     printf("  sum %.3f ms, whole pass %.3f ms\n", sum, timeOf(nil));
     if (!speculate) return;
     int out[kStep];
-    for (int i = 0; i < 4; i++) { times.draft = 0; draft(ids[0], out, kStep - 1, {.params = {.greedy = true}}, 0, nullptr); }
+    for (int i = 0; i < 4; i++) { times.draft = 0; draft(ids[0], out, kStep - 1); }
     printf("  draft %.3f ms\n", times.draft * 1e3);
 }

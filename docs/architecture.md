@@ -22,9 +22,9 @@ base/                errors, files, JSON, base64, SIMD helpers
 
 | Folder | Files |
 |---|---|
-| `model/` | `model` the interface `Model` that the rest of the engine uses · `sequence` the KV cache of one conversation · `weights` reads safetensors and rearranges matrices for the kernels |
-| `qwen4/` | `load` reads the checkpoint · `state` buffers and snapshots · `inputs` embeddings and n-gram rows · `prefill` chunks of up to 4096 tokens · `offload` the part of prefill that runs on the Neural Engine · `step` passes of 1 to 8 tokens · `draft` the MTP head · `vision` the vision tower · `profile` time per kernel |
-| `glimmer/` | `load` · `state` · `pass` passes of every width · `dense_ops` picks the kernel for a matrix product · `drafter` the draft model DFlash-2 |
+| `model/` | `model` the interface `Model` that the rest of the engine uses · `sequence` the KV cache of one conversation · `weights` reads safetensors and rearranges matrices for the kernels · `dflash` the draft model DFlash-2, for both families · `dense_ops` picks the kernel for a product with a matrix of 4 to 6 bits |
+| `qwen4/` | `load` reads the checkpoint · `state` buffers and snapshots · `inputs` embeddings and n-gram rows · `prefill` chunks of up to 4096 tokens · `offload` the part of prefill that runs on the Neural Engine · `step` passes of 1 to 8 tokens · `draft` the draft model or the MTP head · `vision` the vision tower · `profile` time per kernel |
+| `glimmer/` | `load` · `state` · `pass` passes of every width · `vision` the vision tower |
 | `text/` | `family` recognises a checkpoint by its config.json · `tokenizer` · `chat_format` the interface to a family's conversation format · `qwen4_format`, `glimmer_format` write prompts · `qwen4_reply`, `glimmer_reply` take replies apart |
 | `engine/` | `session_cache` reuse between requests · `generate` the generation loop · `drafter` chooses the tokens to check · `repeat_finder` · `sampler` |
 | `cli/` | `models` finds and names models · `settings` the default model and port · `service` the launchd agent · `launch` runs a coding agent on the server |
@@ -50,9 +50,17 @@ The next sections, up to Images, are about Qwen4. Muse Glimmer has one of its ow
 
 On an M4 Max the GPU reads at most about 378 GB/s from main memory (shared and private buffers alike, measured on a 2 GB stream), so the 2.94 GB one pass reads need at least 7.8 ms. The kernels reach that rate when dispatches are allowed to overlap: with the barriers removed a 1-token pass runs in about 8.4 ms. The remaining 2.7 ms is the drain of 13 to 14 dependent dispatch groups per layer. Removing it would need a persistent kernel with a device-wide barrier, which the step path does not use.
 
-That makes long drafts worthwhile when they are likely to be right. `Drafter` takes them from two sources: the MTP head, which costs about 1 ms per token, and an earlier place in the context that continues the last few tokens, which is free. It learns during a generation how often each is right, knows what passes and drafts cost from `Model::costs`, and extends a draft as long as that should raise the tokens per second. One pass checks the draft together with the token before. Emitted tokens always come from the model's own logits, so drafts change the speed and not the choice. The next pass is encoded while the current one runs.
+That makes long drafts worthwhile when they are likely to be right. `Drafter` takes them from two sources: the model, and an earlier place in the context that continues the last few tokens, which is free. It learns during a generation how often each is right, knows what passes and drafts cost from `Model::costs`, and extends a draft as long as that should raise the tokens per second. One pass checks the draft together with the token before. Emitted tokens always come from the model's own logits, so drafts change the speed and not the choice. The next pass is encoded while the current one runs.
 
-Every pass starts with the n-gram rows of its tokens, 16 per token, which the CPU copies from the file: about 0.2 ms per token, while the GPU has nothing to do. `Model::draft` hides most of it. The GPU signals each draft as soon as it is picked, and the CPU reads that token's rows while the GPU works on the next one.
+Every pass starts with the n-gram rows of its tokens, 16 per token, which the CPU copies from the file: about 0.2 ms per token, while the GPU has nothing to do. `Model::draft` hides most of it with the MTP head. The GPU signals each draft as soon as it is picked, and the CPU reads that token's rows while the GPU works on the next one. The draft model's drafts all arrive at once, so several cores read their rows.
+
+**The model's drafts** come from DFlash-2 if its files are there, and else from the MTP head, which costs about 1 ms per token. DFlash-2 is described with Muse Glimmer below. The one for Qwen4 is smaller and differs in three ways:
+
+- It sees what the attention or recurrent part of the next layer reads, after the hyper-connection, and not the stream between two layers. `encodeTap` keeps that in every pass. Of a chunk of a prompt only the last 2,048 tokens count, because it sees no more.
+- Its block is causal: a place sees only the ones before it.
+- Its files are bf16. `WeightStore` rounds the matrices to 6 bits while loading, so that they use the same kernels.
+
+It drafts 7 tokens in about 2 ms, but checking all of them would not pay, because each reads experts of its own. `Drafter` therefore keeps the first ones, as many as should give the most tokens per second. For that `Model::draft` says how likely the reply is to get to each. To save time it only proposes the first 131,072 tokens of the vocabulary, and the last 512, where the marks around tool calls and reasoning are. With the draft model the MTP layer is not loaded and prompts do not run it.
 
 ## Prefill on two processors
 
@@ -106,7 +114,7 @@ The same kernel serves both paths, with different tiles: 64 rows by 32 tokens fo
 
 **Drafts** come from DFlash-2, a model of 5 layers. Unlike an MTP head it guesses a whole block at once: the last token and 7 masks go in, with the streams that the large model left after 5 of its layers as context, and 16 candidates come out for each place. A small table of which token follows which then scores them, on the CPU. A block takes 8 to 9 ms.
 
-**A tree of drafts.** After the first wrong draft of a chain, the rest of the pass is wasted. So the 7 drafts are a tree: `GlimmerDrafter::grow` adds the token that is likeliest to be reached until 7 are together, which is a second choice where the draft model is unsure, and a longer chain where it is sure. The pass takes no longer than for a chain. For each token `gl_prep` gets its depth, which is its position, and `gl_attn` a mask of the tokens before it in its branch. In the caches a token is still stored by its place in the pass, so `commit` moves the accepted ones together if they are not the first. Only models whose `branches()` is true get trees; Qwen4's recurrent layers need a chain.
+**A tree of drafts.** After the first wrong draft of a chain, the rest of the pass is wasted. So the 7 drafts are a tree: `DFlash::grow` adds the token that is likeliest to be reached until 7 are together, which is a second choice where the draft model is unsure, and a longer chain where it is sure. The pass takes no longer than for a chain. For each token `gl_prep` gets its depth, which is its position, and `gl_attn` a mask of the tokens before it in its branch. In the caches a token is still stored by its place in the pass, so `commit` moves the accepted ones together if they are not the first. Only models whose `branches()` is true get trees; Qwen4's recurrent layers need a chain.
 
 **Sampling.** A draft of the likeliest tokens would often miss at temperature 1, where the model itself picks others. So both use the same `Dice`: the random part of the choice depends only on the seed, the place in the reply and the token (the Gumbel-max trick). Where the two distributions are alike, so are the tokens. The tree ranks its candidates with that noise included. What is emitted is still the model's own choice, with the same chances as without drafts.
 
@@ -122,7 +130,8 @@ The same kernel serves both paths, with different tiles: 64 rows by 32 tokens fo
 
 | | Size | Rewinding |
 |---|---|---|
-| KV cache of the 10 attention layers and the MTP layer | about 12.7 KB per token | free, it is indexed by position |
+| KV cache of the 10 attention layers and, without a draft model, the MTP layer | about 12.7 KB per token | free, it is indexed by position |
+| What the draft model sees, the last 2,048 tokens of a ring of 4,096 | 10 MB | free, but a snapshot has a copy |
 | Recurrent state of the 30 linear attention layers, and short convolution histories | 66 MB | needs a snapshot |
 
 During generation the recurrent state stays one pass behind: a pass writes what each token would change, and the next one applies the accepted part first. Taking back wrong drafts is therefore free.
@@ -147,7 +156,7 @@ Up to 4 requests can be under way, each on a thread of its own. It holds a sessi
 
 **Turns.** One thread uses the model at a time, and `TurnQueue` decides which. While a request reads its prompt, it asks after every chunk whether another one is due: one that had the model for at least half a second less. A new request starts half a second below the least time that any other has had, so it goes next, but does not catch up on what the others had before. It has to wait if 4 are under way or the caches would not fit, with that of the conversation it branches off from, and also while another request is still reading a beginning that both have in common, so that this is only read once.
 
-**Shared passes.** A pass of 8 tokens takes much less time than several shorter ones, whether its tokens belong together or not. So requests that write their replies do not run their steps themselves. They divide the 8 places, draft, and hand in their tokens with `TurnQueue::share`. Once all have done so, the thread of one of them runs `Model::stepAll`, and each reads its logits in its next turn. Nothing else may run before all have, because it would overwrite the logits. Chunks of prompts go in between two such passes.
+**Shared passes.** A pass of 8 tokens takes much less time than several shorter ones, whether its tokens belong together or not. So requests that write their replies do not run their steps themselves. They divide the 8 places, draft, and hand in their tokens with `TurnQueue::share`. Once all have done so, the thread of one of them runs `Model::stepAll`, and each reads its logits in its next turn. With a draft model they do not draft themselves, but hand in a `Drafting`. The thread that runs the pass first calls `Model::draftAll`, one run of the draft model for all of them: its 8 places are divided into shorter blocks that do not see each other. The places left in the pass then go to the likeliest drafts, whoever they belong to. Nothing else may run before all have, because it would overwrite the logits. Chunks of prompts go in between two such passes.
 
 In a shared pass the matrix products and the experts treat all tokens alike. Only attention, the linear recurrence with its convolution, and the n-gram layer run once per lane, on that lane's rows and caches. A request that writes alone uses the same passes as before.
 

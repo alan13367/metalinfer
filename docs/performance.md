@@ -30,7 +30,46 @@ Muse Glimmer checks its 7 drafts as a tree instead of a chain. The passes take t
 | 300 tokens of new code, greedy | 4.35 | 4.92 |
 | Rewriting a file, where nearly all drafts are repetitions | 7.47 | 7.47 |
 
+## The draft model of Qwen4
+
+DFlash-2 instead of the MTP head. Both builds replayed the same six replies of 350 tokens, sampled, alternating:
+
+| | MTP head | DFlash-2 |
+|---|---|---|
+| Tokens per pass | 2.21 | 2.62 |
+| Time per pass | 18.5 ms | 20.3 ms |
+| Generation | 119.5 tok/s | 129 tok/s |
+| Prompts of 2,700 / 10,800 / 22,700 tokens, through the server | 1,790 / 1,770 / 1,644 tok/s | 1,862 / 1,842 / 1,732 tok/s |
+| Memory of the server afterwards | 26 GB | 24 GB |
+
+A pass takes about 12 ms for 1 token and 15 for 2, and 1.2 to 1.3 more for each further one, with reading the n-gram rows; a draft takes 2.5. How sure the draft model says it is fits well: of the drafts it gave 45%, 45% were right, of those with 85%, 81%. After prompts read with the Neural Engine 1.4% fewer drafts are right.
+
+## Compared with Splash
+
+[Splash](https://github.com/incoai/splash) 1.9.1 is also C++ and Metal, with a server in Python. Both engines got the same files of Qwen4 and of its draft model, and the same requests from Splash's `dev/benchmarks/speed.py`: 16 coding prompts, greedy, without reasoning, 512 tokens at most, and prompts of 16,000 tokens. Mean of two runs each, in the order Splash, metalinfer, metalinfer, Splash:
+
+| Qwen4 | Splash | metalinfer |
+|---|---|---|
+| Generation, 1 request | 240 tok/s | 208 tok/s |
+| Generation, 4 requests, in total | 347 tok/s | 216 tok/s |
+| Prompt of 16,000 tokens | 1,370 tok/s | 1,575 tok/s |
+| First token, short prompt | 194 ms | 280 ms |
+| First token, 16,000 tokens in the cache | 42 ms | 19 ms |
+
+Splash checks trees of up to 16 tokens per pass and gets 5.5 right per pass on these prompts. By its own log a pass takes 19.0 ms for 8 tokens and 23.9 for 16, and with four requests 44 ms for 32. Accuracy was not compared.
+
 ## Several requests at once
+
+With a draft model, one run of it drafts for all requests that share a pass. Different short tasks of 250 tokens, greedy, tokens per second in total, two rounds each:
+
+| | One draft run each, or the MTP head | One for all |
+|---|---|---|
+| Qwen4, 2 requests | 192, 180 (MTP) | 201, 194 |
+| Qwen4, 4 requests | 245, 228 (MTP); 193, 182 (DFlash-2, not drafting when it does not pay) | 240, 222 |
+| Glimmer, 2 requests | 69, 53 | 80, 58 |
+| Glimmer, 4 requests | 60, 55 | 85, 83 |
+
+The following is older, from before the shared draft runs.
 
 Through the server on AC power, one run each, against the version that answers one request after the other. Greedy, without reasoning; the agents get different short tasks at the same moment.
 
@@ -48,7 +87,7 @@ Through the server on AC power, one run each, against the version that answers o
 
 Text that is easy to guess, like counting, loses: a request alone gets 7 right drafts per pass, and one of four at most one. A pass of 8 unrelated tokens takes 19.7 ms with Qwen4, one of 4 takes 16.0 ms.
 
-With four requests a round of Glimmer takes about 117 ms: 68 for the pass, 37 for four runs of the draft model, 12 for the rest. Not tried: a draft for two of the four in each round, which would leave out half of the draft runs, by calculation 12% more.
+With four requests a round of Glimmer takes about 117 ms: 68 for the pass, 37 for four runs of the draft model, 12 for the rest.
 
 ## Rejected ideas
 
@@ -65,6 +104,10 @@ With four requests a round of Glimmer takes about 117 ms: 68 for the pass, 37 fo
 | The first hyper-connection on the Neural Engine too | less accurate, hardly faster |
 | Vision attention with 1, 3 or 4 tiles of 8 patches per simdgroup instead of 2 | 1.13, 0.90 and 0.71 instead of 0.68 s for 1,508 tokens |
 | Keys of the vision attention stored transposed | no difference |
+| Qwen4: a tree of drafts in passes of up to 8 tokens | 8% more tokens per pass, but wider passes: 0.4% faster by calculation. Not a verdict on wider ones, see the comparison with Splash |
+| Qwen4: the draft model in 4 instead of 6 bits | 1 to 1.5% fewer drafts right, about what it would save; 5 bits, or a least-squares fit of the 6, make no difference |
+| Qwen4: going on with the rest of a block of drafts after a pass | 201 tok/s for 4 requests, less than one draft run for all |
+| Glimmer: repetitions of the context in the tree of drafts, by their own chance, only long ones, or discounted where the draft model disagrees | 3.98 to 4.01 tokens per pass, against 4.01 without: patches gain 8%, the rest loses |
 | Glimmer: draft blocks of 16 tokens, of which the first 7 are used | 3.28 instead of 3.14 tokens per pass, but 4 to 5 ms more per draft: slower |
 | Glimmer: passes of 16 tokens, to check longer repetitions | 98 ms with the kernels for 8, 105 and 194 ms with two that read the weights once, against 53 ms for 8 tokens: at that width compute is the limit |
 | Glimmer: only the upper 4 bits of the output matrix for drafts | as many accepted, but 0.3 to 0.6 ms less per pass of 66 ms, for 84 MB |

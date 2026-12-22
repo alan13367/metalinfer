@@ -18,10 +18,13 @@ public:
     void emitted(int token) { text.push_back(token); }
     /// Drafts up to `most` tokens for a pass that begins with the last emitted one.
     /// after[i] is the index in that pass of the token that out[i] follows.
-    /// `sharers`: how many requests share the pass.
-    int propose(int* out, int* after, int most, int sharers = 1);
-    /// Only the first n tokens of the last proposal were in the pass.
-    void cut(int n);
+    /// `sharers`: how many requests share the pass. If they are several, a draft model
+    /// should draft for all at once: then this returns 0 and fills in `later`, with up to
+    /// `alone` tokens, as the others may leave more room.
+    int propose(int* out, int* after, int most, int sharers = 1, Drafting* later = nullptr, int alone = 0);
+    /// n tokens followed the last emitted one in the pass: fewer than proposed, or those
+    /// drafted later.
+    void ran(int n);
     /// How many tokens of the last proposal turned out right.
     void result(int right);
 
@@ -48,5 +51,6 @@ private:
     std::vector<int> text;
     RepeatFinder finder;
     int maxDepth;
+    double chance[Model::kStep] = {};   // of the drafts of the last proposal
     int fromHead = 0, fromRepeat = 0, matched = 0;   // the last proposal
 };

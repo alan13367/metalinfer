@@ -14,7 +14,9 @@ void Qwen4::load(const std::string& dir, const ModelOptions& options) {
               cfg.ngramSize == 3 && cfg.headsPerNgram == 8 && cfg.pleEmbedDim == 2048 && cfg.pleConvKernel == 4 && cfg.rotaryDim == 64,
           "the kernels are specialised for Qwen4-35B-A3B");
     ws.open(dir);
-    const bool hasMtp = ws.has("mtp.fc_hidden.weight");
+    flash = options.speculate && options.draft.size();
+    if (flash) drafter.open(options.draft, nVocab, DFlash::kQwen4);
+    const bool hasMtp = !flash && ws.has("mtp.fc_hidden.weight");
     if (ws.has("vision_tower.patch_embed.proj.weight")) vision.open(dir);
     layers.resize(cfg.nLayers + hasMtp);
     for (int i = 0; i < (int)layers.size(); i++) layers[i].full = i == cfg.nLayers || cfg.layerTypes[i] == 1;
@@ -30,6 +32,7 @@ void Qwen4::load(const std::string& dir, const ModelOptions& options) {
 void Qwen4::wake() {
     if (weightsIn) return;
     loadWeights();
+    if (flash) drafter.loadWeights();
     Metal::get().wire();
     weightsIn = true;
     if (useAne) offload.start(layers, cfg.nLayers, kChunk);
@@ -51,6 +54,7 @@ void Qwen4::sleep() {
     mixer = {};
     mtp = {};
     ropeFreq = {};
+    drafter.release();
     ws.release();
 }
 
@@ -203,4 +207,21 @@ void Qwen4::loadPipelines() {
     pAneNorm = p("ane_norm");
     pAneStream = p("ane_put_stream");
     pAneAdd = p("ane_add");
+    if (!flash) return;
+    drafter.loadPipelines();
+    drafting.embed = [this](Cmd& c, MBuf ids, MBuf x) {
+        c.bind(pf.embed, {embed.w, embed.sb, ids, x}, {1});
+        c.threads(pf.embed, 512, DFlash::kBlock, 256);
+    };
+    // Only the first and the last rows of the matrix, as the drafts are chosen from those.
+    drafting.head = [this, plain = p("df_plain")](Cmd& c, MBuf in, MBuf, MBuf logits) {
+        constexpr int T = DFlash::kBlock, common = DFlash::kQwen4.common, special = DFlash::kSpecial;
+        c.bind(plain, {in, s.mxd}, {});
+        c.threads(plain, 512 * T, 1, 256);
+        c.barrier();
+        const size_t end = cfg.vocab - special;
+        c.run(multi.head, {lmHead.w, lmHead.sb, s.mxd, logits, s.mxd, s.mxd}, {common, common + special, T, 0}, common / 32, 4);
+        c.run(multi.head, {lmHead.w.at(end * 2048 * 6 / 8), lmHead.sb.at(end * 32 * F), s.mxd, logits.at(common * F), s.mxd, s.mxd},
+              {special, common + special, T, 0}, special / 32, 4);
+    };
 }

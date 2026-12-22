@@ -36,15 +36,24 @@ void Qwen4::allocState() {
     auto inputs = [&](size_t n) { return Inputs{al(n + 1), MBuf(Metal::get().alloc(n * 16 * 80))}; };
     for (Inputs& i : in) i = inputs(T);
     mixed = inputs(kStep);
+    if (flash) {
+        drafter.allocState(DFlash::kWindow, kFlashRing);
+        // A draft runs while no pass does, so it borrows their buffers.
+        const size_t n = DFlash::kBlock;
+        drafting.x = s.x; drafting.in = s.nrm; drafting.sums = s.dn; drafting.br = s.br;
+        drafting.p = al(n * 2 * DFlash::kQwen4.inter); drafting.q = al(n * 2048); drafting.y = al(n * 2048); drafting.ySums = al(n * 32);
+        drafting.act = al(n * DFlash::kQwen4.inter); drafting.actSums = al(n * DFlash::kQwen4.inter / 64);
+    }
     enterLane();
 }
 
 void Qwen4::enterLane() {
+    if (flash) drafter.use(on);
     Live& l = me();
     if (l.par.valid()) return;
     // Some may be there already, if the memory did not suffice the last time.
     auto fill = [](MBuf& b, size_t bytes) { if (!b.valid()) b = Metal::get().allocNow(bytes); };
-    fill(l.hidden, (size_t)kHidden * 8192 * F);
+    if (speculate) fill(l.hidden, (size_t)kHidden * 8192 * F);
     fill(l.in.ids, (kStep + 1) * sizeof(int));
     fill(l.in.rows, (size_t)kStep * 16 * 80);
     for (Ngram& n : l.stepRows) n.fill(-1);
@@ -128,6 +137,16 @@ template <class Fn> void Qwen4::statePieces(int at, Fn f) const {
         for (int j = 1; j <= 3; j++) f(me().gdnRing[i], ((at - j) & (kConvRing - 1)) * row, row);
     }
     for (int j = 1; j <= 9; j++) f(me().pleRing, ((at - j) & (kPleRing - 1)) * row, row);
+    if (!flash) return;
+    // What the draft model sees, in runs that do not wrap around. Before the start of the
+    // sequence these are leftovers, which nobody reads.
+    const int first = (at - DFlash::kWindow) & (kFlashRing - 1), n = std::min(DFlash::kWindow, kFlashRing - first);
+    for (int i = 0; i < DFlash::kLayers; i++)
+        for (const MBuf& b : {drafter.ringK(), drafter.ringV()}) {
+            const size_t layer = i * kFlashRing * drafter.vec();
+            f(b, layer + first * drafter.vec(), n * drafter.vec());
+            if (n < DFlash::kWindow) f(b, layer, (DFlash::kWindow - n) * drafter.vec());
+        }
 }
 
 size_t Qwen4::snapBytes() const {

@@ -10,5 +10,5 @@ Family familyOf(const Json& config);
 /// The same for a model directory; None if there is no readable config.json.
 Family familyOfDir(const std::string& dir);
 
-/// Whether `config` is a DFlash-2 draft model for the Glimmer checkpoint `target`.
-bool isGlimmerDraft(const Json& config, const Json& target);
+/// Whether `config` is a DFlash-2 draft model for the checkpoint `target`.
+bool isDraftOf(const Json& config, const Json& target);

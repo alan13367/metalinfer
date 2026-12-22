@@ -30,9 +30,21 @@ struct Plan {
     }
 };
 
-int Drafter::propose(int* out, int* after, int most, int sharers) {
+/// How many of n drafts to check: chance[i] is that of the first i + 1 being right.
+static int worth(const DraftCosts& c, const double* chance, int n) {
+    double tokens = 1, cost = c.pass + c.draft, best = tokens / cost;
+    int keep = 0;
+    for (int i = 0; i < n; i++) {
+        tokens += chance[i];
+        cost += c.check + (i ? 0 : c.many);
+        if (tokens / cost > best) best = tokens / cost, keep = i + 1;
+    }
+    return keep;
+}
+
+int Drafter::propose(int* out, int* after, int most, int sharers, Drafting* later, int alone) {
     fromHead = fromRepeat = 0;
-    std::iota(after, after + most, 0);
+    std::iota(after, after + std::max(most, alone), 0);
     if (maxDepth == 0 || most < 1) return 0;
     finder.add(text, (int)text.size() - 1);
     auto available = [&](const RepeatFinder::Match& r) { return r.length ? (int)text.size() - r.next : 0; };
@@ -51,8 +63,17 @@ int Drafter::propose(int* out, int* after, int most, int sharers) {
         return fromRepeat;
     }
 
-    fromHead = m.draft(text.back(), out, byHead.drafts, dice, (int)text.size() - first, after);
+    // A draft model writes a whole block in the time of one token, and says how sure it
+    // is of each: then those are kept that are worth checking.
+    const bool block = costs.token == 0;
+    if (block && sharers > 1 && later && maxDepth > 0) {
+        *later = {.next = text.back(), .most = std::min(maxDepth, alone), .dice = &dice, .place = (int)text.size() - first, .out = out, .after = m.branches() ? after : nullptr, .chance = chance};
+        return 0;
+    }
+    std::fill(chance, chance + Model::kStep, 0);
+    fromHead = m.draft(text.back(), out, block ? std::min(maxDepth, most) : byHead.drafts, dice, (int)text.size() - first, after, chance);
     if (fromHead < 1) return 0;
+    if (block && !m.branches()) return fromHead = worth(costs, chance, fromHead);
     for (int i = 0; i < fromHead; i++) if (after[i] != i) return fromHead;   // a tree, which has no single end
     // The drafts may have run into a repetition that carries on after them.
     const size_t size = text.size();
@@ -67,7 +88,8 @@ int Drafter::propose(int* out, int* after, int most, int sharers) {
     return fromHead + fromRepeat;
 }
 
-void Drafter::cut(int n) {
+void Drafter::ran(int n) {
+    if (!fromRepeat) fromHead = n;
     fromHead = std::min(fromHead, n);
     fromRepeat = std::min(fromRepeat, n - fromHead);
 }

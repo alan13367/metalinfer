@@ -51,14 +51,13 @@ template <class Fn> static void eachDirectory(Fn f) {
 }
 
 std::string findDraft(const std::string& model) {
-    if (familyOfDir(model) != Family::Glimmer) return "";   // the others bring their own
     const Json target = parseJson(readFile(model + "/config.json"));
     std::string found;
     eachDirectory([&](const fs::path& dir, const std::string&) {
         std::error_code e;
         if (found.size() || !fs::exists(dir / "config.json", e) || !hasWeights(dir)) return;
         try {
-            if (isGlimmerDraft(parseJson(readFile(dir / "config.json")), target)) found = dir.string();
+            if (isDraftOf(parseJson(readFile(dir / "config.json")), target)) found = dir.string();
         } catch (const std::exception&) {}   // not for us
     });
     return found;
@@ -119,9 +118,10 @@ int runModels(const Options&) {
     const std::string chosen = resolveModel("");
     for (auto& m : findModels()) {
         printf("%s %s\n    %s\n", m.path == chosen ? "*" : " ", m.name.c_str(), m.path.c_str());
-        if (familyOfDir(m.path) != Family::Glimmer) continue;
         const std::string draft = findDraft(m.path);
-        printf("    draft model: %s\n", draft.empty() ? "none, see the README; generation would be about three times as fast" : draft.c_str());
+        const char* without = familyOfDir(m.path) == Family::Glimmer ? "none, see the README; generation would be about three times as fast"
+                                                                     : "none, see the README; drafts come from the model's own head, which is slower";
+        printf("    draft model: %s\n", draft.empty() ? without : draft.c_str());
     }
     printf("* is the default; change it with: metalinfer use <name>\n");
     return 0;

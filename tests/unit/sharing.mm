@@ -22,7 +22,9 @@ public:
     long passes = 0, breakAt = 0;   // which pass fails
     PictureCache pictures;
     int looks = 0;                  // pictures that went through the vision tower
-    bool breakSave = false, breakLane = false;   // the next one fails
+    bool breakSave = false, breakLane = false, breakDrafts = false;   // the next one fails
+    static inline bool blocks = false;   // drafts like a draft model, for several lanes at once
+    long sharedDrafts = 0;
     bool entered[kLanes] = {};
 
     FakeModel() { nVocab = kVocab; maxSeq = 20000; out.resize(kStep * kVocab); }
@@ -86,13 +88,23 @@ public:
     void step(const int* ids, int T, const int*) override { pass({{on, ids, T, nullptr}}); }
     void stepAll(const std::vector<Part>& parts) override { sharedPasses++; pass(parts); }
     void commit(int n, const int*) override { h[on] = after[on][n - 1]; pos += n; seq->cut(pos); }
-    int draft(int id, int* to, int k, const Dice&, int, int*) override {
+    int draft(int id, int* to, int k, const Dice&, int, int*, double*) override {
         Inside in(*this);
-        uint64_t g = h[on];
-        for (int i = 0; i < k; i++) { g = add(g, id); id = to[i] = i == 2 ? 7 : next(g); }
+        guess(h[on], id, to, k);
         return k;
     }
-    DraftCosts costs() const override { return {10, 1, 0.1, 1, 0.1, 5}; }
+    void draftAll(const std::vector<Drafting*>& all) override {
+        Inside in(*this);
+        check(blocks && all.size() <= (size_t)kLanes, "should not draft together");
+        sharedDrafts += all.size() > 1;
+        if (all.size() > 1 && std::exchange(breakDrafts, false)) die("drafts failed");
+        for (Drafting* d : all) {
+            d->got = std::min(d->most, all.size() == 1 ? 7 : all.size() == 2 ? 3 : 1);
+            guess(h[d->lane], d->next, d->out, d->got);
+            for (int i = 0; i < d->got; i++) d->chance[i] = 0.9 - i * 0.1;
+        }
+    }
+    DraftCosts costs() const override { return {10, 1, 0.1, 1, blocks ? 0 : 0.1, 5}; }
     float* logits(int t) const override { return const_cast<float*>(&out[(size_t)t * kVocab]); }
     void profile(int, int) override {}
 
@@ -103,6 +115,9 @@ private:
         ~Inside() { m.inside--; }
     };
     uint64_t h[kLanes] = {}, after[kLanes][kStep];
+    static void guess(uint64_t g, int id, int* to, int k) {   // the third one is wrong
+        for (int i = 0; i < k; i++) { g = add(g, id); id = to[i] = i == 2 ? 7 : next(g); }
+    }
     void pass(const std::vector<Part>& parts) {
         Inside in(*this);
         const int was = on;
@@ -243,6 +258,7 @@ static void sameInstructions() {
     }
     EXPECT_EQ(cached, 3);
     EXPECT_EQ(b.model.sharedPasses > 20, true);
+    EXPECT_EQ(b.model.sharedDrafts > 0, FakeModel::blocks);
     EXPECT_EQ(b.cache.size(), 4u);
 }
 
@@ -299,6 +315,19 @@ static void failure() {
         if (r[i].error.empty()) EXPECT_EQ(r[i].g.ids == expected(prompts[i], 200), true);
     }
     EXPECT_EQ(failed > 0, true);
+    EXPECT_EQ(b.ask(prompts[0], {}, 50).g.ids == expected(prompts[0], 50), true);
+}
+
+/// So do drafts that fail for several requests.
+static void failedDrafts() {
+    Bench b;
+    b.model.breakDrafts = true;
+    const Ids prompts[2] = {text(300), text(300)};
+    Bench::Result r[2];
+    std::vector<std::thread> t;
+    for (int i = 0; i < 2; i++) t.emplace_back([&, i] { r[i] = b.ask(prompts[i], {}, 300); });
+    for (auto& x : t) x.join();
+    for (int i = 0; i < 2; i++) EXPECT_EQ(r[i].error, "drafts failed");
     EXPECT_EQ(b.ask(prompts[0], {}, 50).g.ids == expected(prompts[0], 50), true);
 }
 
@@ -396,10 +425,15 @@ static bool askedWhileOthersWrite() {
 int main() {
     Metal::get().dev = MTLCreateSystemDefaultDevice();   // only for its memory
     auto asked = std::async(std::launch::async, askedWhileOthersWrite);   // takes two seconds
-    shortOneFirst();
-    sameInstructions();
-    crowd();
-    failure();
+    for (bool blocks : {false, true}) {
+        FakeModel::blocks = blocks;
+        shortOneFirst();
+        sameInstructions();
+        crowd();
+        failure();
+    }
+    failedDrafts();
+    FakeModel::blocks = false;
     picturesStay();
     failedSave();
     failedLane();

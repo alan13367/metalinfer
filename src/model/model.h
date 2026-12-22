@@ -35,6 +35,17 @@ struct DraftCosts {
     int depth;      // most tokens worth drafting at once
 };
 
+/// What Model::draftAll does for one lane; see Model::draft for the arguments.
+struct Drafting {
+    int lane = 0, next = 0, most = 0;
+    const Dice* dice = nullptr;
+    int place = 0;
+    int* out = nullptr;
+    int* after = nullptr;
+    double* chance = nullptr;
+    int got = 0;   // how many it wrote
+};
+
 /// A network and its live state: a position in one attached sequence. Each
 /// family of models is a subclass, and loadModel() in cli/session.h picks it.
 ///
@@ -129,8 +140,13 @@ public:
     /// current logits. Returns how many were written. The reply's tokens are picked
     /// with `dice`, and the first draft is number `place`. With `after`, a model that
     /// branches may propose a tree, for a pass that begins with `next`: after[i] is the
-    /// index in that pass of the token that out[i] follows.
-    virtual int draft(int next, int* out, int k, const Dice& dice = {.params = {.greedy = true}}, int place = 0, int* after = nullptr) = 0;
+    /// index in that pass of the token that out[i] follows. chance[i] becomes an estimate
+    /// of how likely the reply gets to out[i], or stays as it is if the model has none.
+    virtual int draft(int next, int* out, int k, const Dice& dice, int place, int* after = nullptr, double* chance = nullptr) = 0;
+    int draft(int next, int* out, int k) { return draft(next, out, k, {.params = {.greedy = true}}, 0); }
+    /// draft() for several lanes in the time of one, with fewer tokens for each. Only for
+    /// models with a draft model: those whose costs() have no price per token.
+    virtual void draftAll(const std::vector<Drafting*>&) { die("this model drafts for one request at a time"); }
     virtual DraftCosts costs() const = 0;
     /// Logits after the last prefill, or after token t of the last step().
     virtual float* logits(int t = 0) const = 0;

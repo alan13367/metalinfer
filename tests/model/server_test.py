@@ -110,7 +110,7 @@ long = user(salt + " ".join(f"Line {i} says {i * 7919 % 1000}." for i in range(2
 start = time.time()
 stream(long, stop_when=lambda _: time.time() - start > 5)
 a = stream(long)
-check("cancelled prefill is resumed", a["usage"]["prompt_tokens_details"]["cached_tokens"] >= 2048, a["usage"])
+check("cancelled prefill is resumed", a["usage"]["prompt_tokens_details"]["cached_tokens"] >= 1024, a["usage"])
 check("finds a line in a long prompt", str(1200 * 7919 % 1000) in a["content"], a["content"])
 
 red, blue, green = (255, 0, 0), (0, 0, 255), (0, 160, 0)

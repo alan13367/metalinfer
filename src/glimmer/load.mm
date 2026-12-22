@@ -23,7 +23,7 @@ void Glimmer::load(const std::string& dir, const ModelOptions& options) {
     ws.open(dir);
     if (ws.has("vision_projection.weight")) vision.open(dir, root);
     speculate = options.speculate && options.draft.size();
-    if (speculate) drafter.open(options.draft, nVocab);
+    if (speculate) drafter.open(options.draft, nVocab, DFlash::kGlimmer);
     allocState();
     reset();
     loadPipelines();
@@ -84,7 +84,7 @@ void Glimmer::loadWeights() {
 
 void Glimmer::loadPipelines() {
     auto p = [](const char* n) { return Metal::get().pipe(n); };
-    ps = {p("gl_embed"), p("gl_norm"), p("gl_act"), p("gl_prep"), p("gl_attn_step"), p("gl_attn_many"), p("df_tap"), p("gl_limit"), p("gl_image")};
+    ps = {p("gl_embed"), p("norm_6656"), p("act_19968"), p("gl_prep"), p("gl_attn_step"), p("gl_attn_many"), p("gl_limit"), p("gl_image")};
     ops.load();
     if (speculate) drafter.loadPipelines();
 }

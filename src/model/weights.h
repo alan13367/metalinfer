@@ -59,7 +59,8 @@ public:
     int addRows(QMat& q, const std::string& name, int first = 0, int step = 1, int srcFirst = 0, int srcRows = -1);
     /// One tensor, same row order.
     QMat load(const std::string& name, int K, int bits, int G);
-    /// A matrix for the kernels in dense.metal. Its width tells the bits.
+    /// A matrix for the kernels in dense.metal. Its width tells the bits; one in bf16
+    /// is quantised to 6.
     Dense dense(const std::string& name, int K);
     /// A matrix whose rows stay packed as they are, as embeddings do.
     QMat packed(const std::string& name, int K);
@@ -96,4 +97,5 @@ private:
     std::vector<id<MTLBuffer>> buffers;   // all of them, arenas included
 
     MBuf alloc(size_t bytes);
+    Dense quantised(const std::string& name, int K);
 };

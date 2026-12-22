@@ -34,6 +34,13 @@ build/tests/vision ~/Models/mlx-community/Muse-Glimmer-1.5-30B-oQ4e picture.png 
 python3 tests/model/glimmer_vision_reference.py ~/Models/mlx-community/Muse-Glimmer-1.5-30B-oQ4e picture.png out
 ```
 
+The draft model can be compared without the large one, in a Python that has dflash-mlx. The difference to fp32 is mostly the rounding of its matrices:
+
+```sh
+build/tests/draft ~/Models/RadixArk/Qwen4-35B-A3B-Dflash2 out
+python3 tests/model/draft_reference.py ~/Models/RadixArk/Qwen4-35B-A3B-Dflash2 out
+```
+
 After changing a kernel, compare the logits with a build from before the change. The files are identical unless the arithmetic changed:
 
 ```sh

@@ -98,13 +98,36 @@ SessionCache::Use::Room SessionCache::Use::room() const {
     return {n, Model::kStep * (i + 1) / n - Model::kStep * i / n};
 }
 
-int SessionCache::Use::step(const int* ids, int T, const int* after) {
+/// Drafts for all steps that ask for it, and gives the places that are left in the pass
+/// to the drafts that are likeliest to be right, as long as they are worth their time.
+static void draftFor(Model& m, const std::vector<SharedStep*>& all, int total) {
+    std::vector<SharedStep*> asking;
+    std::vector<Drafting*> drafts;
+    for (SharedStep* x : all) if (x->draft) { asking.push_back(x); drafts.push_back(x->draft); }
+    if (drafts.empty() || total >= Model::kStep) return;
+    m.draftAll(drafts);
+    const DraftCosts c = m.costs();
+    double tokens = (double)all.size(), cost = c.pass + c.many + c.draft + c.check * total;
+    for (; total < Model::kStep; total++) {
+        SharedStep* best = nullptr;
+        auto chance = [](const SharedStep* x) { return x->draft->chance[x->part.T - 1]; };
+        for (SharedStep* x : asking) if (x->part.T <= x->draft->got && (!best || chance(x) > chance(best))) best = x;
+        if (!best || chance(best) * cost < c.check * tokens) return;
+        tokens += chance(best);
+        cost += c.check;
+        best->part.T++;
+    }
+}
+
+int SessionCache::Use::step(const int* ids, int T, const int* after, Drafting* draft) {
     Model& m = cache.m;
+    if (draft) draft->lane = s->lane;
     if (!relay.share) {
+        check(!draft, "nobody to draft with");
         m.step(ids, T, after);
         return 0;
     }
-    SharedStep mine{.part = {s->lane, ids, T, after}, .error = {}};
+    SharedStep mine{.part = {s->lane, ids, T, after}, .draft = draft, .error = {}};
     const double t0 = nowSec();
     wanted &= relay.share(mine, [&m](const std::vector<SharedStep*>& all) {
         // Together they are too long if a request has begun to write since the first
@@ -112,17 +135,21 @@ int SessionCache::Use::step(const int* ids, int T, const int* after) {
         const int most = Model::kStep / (int)all.size();
         int total = 0;
         for (const SharedStep* x : all) total += x->part.T;
-        std::vector<Model::Part> parts;
-        int first = 0;
-        for (SharedStep* x : all) {
-            if (total > Model::kStep) x->part.T = std::min(x->part.T, most);
-            x->first = first;
-            first += x->part.T;
-            parts.push_back(x->part);
+        if (total > Model::kStep) {
+            total = 0;
+            for (SharedStep* x : all) total += x->part.T = std::min(x->part.T, most);
         }
         const double begun = nowSec();
         std::exception_ptr error;
         try {
+            draftFor(m, all, total);
+            std::vector<Model::Part> parts;
+            int first = 0;
+            for (SharedStep* x : all) {
+                x->first = first;
+                first += x->part.T;
+                parts.push_back(x->part);
+            }
             if (parts.size() > 1) m.stepAll(parts);
             else {
                 m.use(parts[0].lane);

@@ -29,7 +29,7 @@ xcrun metal -std=metal3.2 -fsyntax-only build/kernels.metal    # check kernels, 
 
 - The Makefile finds sources by wildcard, one folder deep: `src/*/*.cpp`, `src/*/*.mm`, `tests/unit/*.cpp`, `tests/unit/*.mm`, `tests/model/*.mm`.
 - A new kernel file has to be added to `KERNELS` in the Makefile. `common.metal` comes first, because all of them are compiled as one unit.
-- Kernels are looked up by name in `loadPipelines` (`load.mm` of each family) and in `src/glimmer/dense_ops.mm`, often with a suffix. For Qwen4: `_one` for passes of 1 token, `_multi` for 2 to 8, `_rest` for the small tiles of a prefill matrix. A search for the full name may find nothing although the kernel is used.
+- Kernels are looked up by name in `loadPipelines` (`load.mm` of each family) and in `src/model/dense_ops.mm` and `dflash.mm`, often with a suffix. For Qwen4: `_one` for passes of 1 token, `_multi` for 2 to 8, `_rest` for the small tiles of a prefill matrix. A search for the full name may find nothing although the kernel is used.
 - Shapes are constants in `kernels/common.metal` and `kernels/glimmer.metal`, and `load` checks the model against the same numbers. The loader rearranges the weights for the kernels, so a change of layout needs both sides.
 - Each unit test is a program of its own: `EXPECT_EQ` and `EXPECT_THROWS` from `tests/expect.h`, and `return finish("name")` at the end.
 
@@ -48,7 +48,7 @@ xcrun metal -std=metal3.2 -fsyntax-only build/kernels.metal    # check kernels, 
 
 ## Checking a change
 
-**Arithmetic.** Save the output of `./metalinfer force ids.txt before.txt` with the old build, repeat it with the new one, and compare with `cmp`. With `--image FILE`, `ids.txt` holds the placeholders. The output is the same on every run, so a refactor has to give identical files. `force`, `logits`, `check`, `bench`, `benchgen` and `prof` only use the GPU. `build/tests/offload` covers the Neural Engine, `build/tests/vision` the vision tower.
+**Arithmetic.** Save the output of `./metalinfer force ids.txt before.txt` with the old build, repeat it with the new one, and compare with `cmp`. With `--image FILE`, `ids.txt` holds the placeholders. The output is the same on every run, so a refactor has to give identical files. `force`, `logits`, `check`, `bench`, `benchgen` and `prof` only use the GPU. `build/tests/draft` covers the draft models, `build/tests/offload` the Neural Engine, `build/tests/vision` the vision tower.
 
 **Accuracy.** The reference is MLX at fp32, not its default bf16, which flips nearly tied tokens itself. Compare the top-20 logits or the KL divergence, not the generated text: greedy text may differ between draft depths, cache states, and with or without the Neural Engine. That is rounding, not a bug.
 

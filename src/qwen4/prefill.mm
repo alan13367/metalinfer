@@ -94,6 +94,7 @@ void Qwen4::encodeChunk(Cmd& c, int li, int T, int at, bool write) {
         write = false;
     }
     encodeChunkHC(c, L.ahc, T, write);
+    encodeTap(c, li, 0, T, T);
     encodeTiled(c, qmm.proj, proj.w, proj.sb, s.mxd, s.p, proj.M, 2048, proj.M, T);
     c.barrier();
     encodeMixer(c, li, T, at);
@@ -187,6 +188,8 @@ bool Qwen4::prefill(const int* ids, int n, const PrefillHooks* hooks, const std:
                 }
                 encodeChunkHC(c, mixer, T, !share);
                 if (last) encodeMul(c, kHead, lmHead, s.mxd.at((size_t)(T - 1) * 2048 * F), s.logits, 1, cfg.vocab);
+                c.barrier();
+                encodeFlash(c, {{on, 0, T, pos, pos + T, {}}}, T);
             }
             c.barrier();
             if (speculate && last) {

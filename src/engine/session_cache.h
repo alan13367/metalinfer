@@ -8,6 +8,7 @@
 /// What one request adds to a pass that several share.
 struct SharedStep {
     Model::Part part;
+    Drafting* draft = nullptr;  // to be done before the pass, whose tokens then follow part.ids[0]
     int first = 0;              // where its logits begin
     double sec = 0;             // what the pass took
     std::exception_ptr error;   // if it failed
@@ -62,9 +63,10 @@ public:
         struct Room { int sharers, tokens; };
         Room room() const;
         /// Model::step(), in one pass with those of other requests. Returns the index
-        /// of the first logits. commit() has to follow before the next call.
-        int step(const int* ids, int T, const int* after);
-        int ran = 0;          // how many tokens of the last step were in the pass: some drafts may be left out
+        /// of the first logits. commit() has to follow before the next call. With `draft`
+        /// T is 1, and drafts that are made for all requests at once follow in ids.
+        int step(const int* ids, int T, const int* after, Drafting* draft = nullptr);
+        int ran = 0;          // how many tokens of the last step were in the pass: some drafts may be left out, or added by `draft`
         bool wanted = true;   // false once nobody wants the reply any more
         /// Forgets the session, after an error left it in an unknown state.
         void drop();

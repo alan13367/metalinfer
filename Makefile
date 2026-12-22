@@ -8,7 +8,7 @@ PREFIX ?= $(HOME)/.local
 # Compiled as one unit, in this order: common.metal has what the others share.
 KERNELS := $(addprefix kernels/,common.metal matvec.metal matmul.metal hyper_connection.metal \
              linear_attention.metal attention.metal moe.metal ple.metal mtp.metal ane.metal vision.metal \
-             dense.metal glimmer.metal glimmer_vision.metal)
+             dense.metal dflash.metal glimmer.metal glimmer_vision.metal)
 
 SRCS := $(wildcard src/*/*.cpp src/*/*.mm)
 OBJS := $(patsubst src/%,$(BUILD)/%.o,$(SRCS)) $(BUILD)/kernels.o

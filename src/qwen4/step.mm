@@ -130,6 +130,7 @@ void Qwen4::encodeLayer(Cmd& c, int li, int T, const Spans& spans, bool write) {
     }
 
     encodeHC(c, L.ahc, T, write);
+    encodeTap(c, li, 0, T, T);
     if (L.full) {
         encodeMul(c, kProj, L.attn.proj, s.mxd, s.p, T, 9856);
         c.barrier();
@@ -162,6 +163,7 @@ void Qwen4::encodeStep(Cmd& c, const Inputs& from, int T, const Spans& spans, bo
     if (allLogits) encodeMul(c, kHead, lmHead, s.mxd, s.logits, T, cfg.vocab);
     else encodeMul(c, kHead, lmHead, s.mxd.at((size_t)(T - 1) * 2048 * F), s.logits, 1, cfg.vocab);
     if (speculate) for (const Span& n : spans) encodeHidden(c, s.x.at((size_t)n.first * 8192 * F), live[n.lane].hidden, n.at, n.T);
+    encodeFlash(c, spans, T);
 }
 
 /// Values an already encoded pass reads when it runs: the position, then the

@@ -3,6 +3,7 @@
 #include "qwen4/layers.h"
 #include "qwen4/offload.h"
 #include "gpu/tiled.h"
+#include "model/dflash.h"
 #include "model/model.h"
 #include "qwen4/vision.h"
 #include <array>
@@ -30,15 +31,20 @@ public:
     void step(const int* ids, int T, const int* after) override;
     void stepAll(const std::vector<Part>& parts) override;
     void commit(int accepted, const int* path) override;
-    int draft(int next, int* out, int k, const Dice& dice, int place, int* after) override;
+    int draft(int next, int* out, int k, const Dice& dice, int place, int* after, double* chance) override;
+    void draftAll(const std::vector<Drafting*>& all) override;
     using Model::draft;
     float* logits(int t = 0) const override { return (float*)s.logits.host() + (size_t)t * cfg.vocab; }
-    DraftCosts costs() const override { return {.pass = 11.5, .many = 1.2, .check = 1.2, .draft = 0, .token = 0.95, .depth = 6}; }
+    DraftCosts costs() const override {
+        if (flash) return {.pass = 12, .many = 2, .check = 1.25, .draft = 2.5, .token = 0, .depth = 7};
+        return {.pass = 11.5, .many = 1.2, .check = 1.2, .draft = 0, .token = 0.95, .depth = 6};
+    }
     void profile(int T, int ctx) override;
 
 private:
     static constexpr int kDraftVocab = 131072;   // the draft only considers the most common tokens
     static constexpr int kPleRing = 8192; // PLE conv history (power of two, > kChunk + 9)
+    static constexpr int kFlashRing = 4096;       // positions in the caches of the draft model (power of two)
     static constexpr int kHidden = 512;   // hidden streams kept for the draft head (power of two)
     static constexpr int kGrow = 32768;   // KV cache growth step, tokens
     static constexpr size_t kScores = 16 << 20;   // block scores held at once
@@ -52,7 +58,10 @@ private:
     HcW mixer;
     struct { HcW mixer; QMat fcE, fcH; MBuf normE, normH; } mtp;
     std::vector<LayerW> layers;           // the MTP layer, if any, comes last
-    bool speculate = false, useAne = false;
+    bool speculate = false, useAne = false;   // speculate: with the MTP layer
+    bool flash = false;                   // or with a draft model
+    DFlash drafter;
+    DFlash::Shared drafting;
 
     MBuf ropeFreq;
     struct Inputs { MBuf ids, rows; } in[3], mixed;   // of the chunks of a prefill, and of a shared pass
@@ -142,6 +151,12 @@ private:
     void encodeChunk(Cmd& c, int li, int T, int at, bool write);
     Scratch partScratch(int index, int first, int size) const;
     void encodeShared(Cmd& c, int T);
+    /// What the draft model needs from a chunk of T tokens: the last ones it can see.
+    static int flashFirst(int T) { return std::max(0, T - DFlash::kWindow); }
+    /// Keeps the input of layer li's attention for the draft model, if it wants it. s holds
+    /// the T tokens of a pass from number `first` on, of `all`.
+    void encodeTap(Cmd& c, int li, int first, int T, int all);
+    void encodeFlash(Cmd& c, const Spans& spans, int all);
     void encodeHidden(Cmd& c, MBuf x, MBuf hidden, Arg at, int T);
     void encodeMtp(Cmd& c, MBuf streams, MBuf next, int T, int at, bool logits);
     int encodeCatchUp(Cmd& c, int next, bool logits);
@@ -157,5 +172,6 @@ private:
     void dropAhead() {
         for (Live& l : live) for (Ahead& a : l.ahead) a = {};
         together = {};
+        drafter.drop();
     }
 };

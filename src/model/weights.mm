@@ -174,7 +174,48 @@ static void packDense(const uint8_t* src, size_t rowBytes, int groups, int bits,
 
 static void readAll(int fd, uint8_t* p, size_t n, size_t off);
 
+/// Quantises 64 values to 6 bits, packed as in a checkpoint. sb: scale | bias << 16.
+static void quantise(const float* v, uint8_t* out, uint32_t& sb) {
+    auto bf16 = [](float x) { uint32_t u; memcpy(&u, &x, 4); return (u + 0x7fff + (u >> 16 & 1)) >> 16; };
+    auto value = [](uint32_t b) { float x; b <<= 16; memcpy(&x, &b, 4); return x; };
+    const auto [lo, hi] = std::minmax_element(v, v + 64);
+    const uint32_t bias = bf16(*lo), scale = bf16((*hi - value(bias)) / 63);
+    const float s = value(scale), b = value(bias);
+    sb = bias << 16 | scale;
+    for (int i = 0; i < 64; i += 4) {
+        uint32_t q = 0;
+        for (int j = 0; j < 4; j++) q |= (uint32_t)(s > 0 ? std::clamp(lroundf((v[i + j] - b) / s), 0l, 63l) : 0) << (6 * j);
+        memcpy(out + i / 4 * 3, &q, 3);
+    }
+}
+
+Dense WeightStore::quantised(const std::string& name, int K) {
+    const TensorRef& w = ref(name);
+    const int M = w.shape[0], NG = K / 64;
+    check(w.shape.size() == 2 && w.shape[1] == K && K % 64 == 0 && M % 8 == 0, "unexpected shape of " + name);
+    Dense d;
+    d.M = M; d.K = K; d.bits = 6;
+    d.w = alloc((size_t)M * K / 2);
+    d.e = alloc((size_t)M * K / 4);
+    d.sb = alloc((size_t)M * NG * 4);
+    const int fd = shards[w.shard].fd;
+    for (int r0 = 0; r0 < M; r0 += 8)
+        tasks.push_back([=, start = w.start] {
+            const size_t rowBytes = (size_t)K * 6 / 8, first = (size_t)r0 * K;
+            std::vector<uint8_t> raw((size_t)8 * K * 2), packed(8 * rowBytes + 8);
+            std::vector<float> v((size_t)8 * K);
+            readAll(fd, raw.data(), raw.size(), start + first * 2);
+            bf16ToF32((const uint16_t*)raw.data(), v.data(), (int)v.size());
+            uint32_t* out = (uint32_t*)d.sb.host() + (size_t)r0 * NG;
+            for (int i = 0; i < 8; i++) for (int g = 0; g < NG; g++)
+                quantise(&v[(size_t)i * K + g * 64], &packed[i * rowBytes + g * 48], out[g * 8 + i]);
+            packDense(packed.data(), rowBytes, NG, 6, (uint8_t*)d.w.host() + first / 2, (uint8_t*)d.e.host() + first / 4);
+        });
+    return d;
+}
+
 Dense WeightStore::dense(const std::string& name, int K) {
+    if (ref(name).dtype == "BF16") return quantised(name, K);
     const std::string base = name.substr(0, name.size() - 7);
     const TensorRef &w = ref(name), &s = ref(base + ".scales"), &b = ref(base + ".biases");
     const int M = w.shape[0], bits = (int)llround(32.0 * w.shape.back() / K), NG = K / 64;

@@ -170,3 +170,84 @@ kernel void dense_one(DENSE_ARGS) {
 DENSE(4)
 DENSE(5)
 DENSE(6)
+
+constant float kAct = 1.0f / 8;   // further scale of the MLP activations, which have outliers
+
+inline float tg_sum(float v, threadgroup float* part, uint sgid, uint nsg, uint lane) {
+    const float mine = simd_sum(v);
+    if (lane == 0) part[sgid] = mine;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float z = 0;
+    for (uint i = 0; i < nsg; ++i) z += part[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return z;
+}
+
+// Writes 4 inputs of a matrix per lane, 128 in a row from `at`, and their two sums.
+inline void put_input(device half* out, device float* sums, int at, float4 v, uint lane) {
+    const half4 h = half4(v * kIn);
+    ((device half4*)(out + at))[lane] = h;
+    const float s = dot(float4(h), float4(1));
+    const float a = simd_sum(lane < 16 ? s : 0.0f), b = simd_sum(lane < 16 ? 0.0f : s);
+    if (lane == 0) { sums[at / 64] = a; sums[at / 64 + 1] = b; }
+}
+
+// Ends one block and begins the next: X += norm(Y) * N1, Out = norm(X) * N2.
+// One threadgroup of 4 simdgroups per token. mode 0: nothing to add;
+// 1: as above; 2: Y comes from an MLP, whose inputs were scaled.
+template <int HS>
+kernel void norm_in(device float4* X [[buffer(0)]], device const float4* Y [[buffer(1)]], device const float4* N1 [[buffer(2)]],
+                    device const float4* N2 [[buffer(3)]], device half* Out [[buffer(4)]], device float* Sums [[buffer(5)]],
+                    constant int& mode [[buffer(6)]], TG_ARGS) {
+    constexpr int R = HS / 512;
+    const float eps = HS == 2048 ? 1e-6f : 1e-5f;
+    X += (size_t)tgid * (HS / 4);
+    Y += (size_t)tgid * (HS / 4);
+    threadgroup float part[8];
+    float4 x[R];
+    const int at = sgid * 32 + lane;
+    if (mode) {
+        const float k = mode == 2 ? 1.0f / kAct : 1.0f;
+        float4 y[R];
+        float ss = 0;
+        for (int r = 0; r < R; ++r) { y[r] = Y[r * 128 + at] * k; ss += dot(y[r], y[r]); }
+        const float inv = rsqrt(tg_sum(ss, part, sgid, nsg, lane) / HS + 1e-8f);
+        for (int r = 0; r < R; ++r) {
+            x[r] = X[r * 128 + at] + y[r] * inv * N1[r * 128 + at];
+            X[r * 128 + at] = x[r];
+        }
+    } else for (int r = 0; r < R; ++r) x[r] = X[r * 128 + at];
+    float ss = 0;
+    for (int r = 0; r < R; ++r) ss += dot(x[r], x[r]);
+    const float inv = rsqrt(tg_sum(ss, part, sgid, nsg, lane) / HS + eps);
+    for (int r = 0; r < R; ++r)
+        put_input(Out + (size_t)tgid * HS, Sums + (size_t)tgid * (HS / 64), (r * 4 + sgid) * 128, x[r] * inv * N2[r * 128 + at], lane);
+}
+
+// silu(gate) * up. IS / 512 threadgroups of 4 simdgroups per token.
+template <int IS>
+kernel void act_in(device const float* P [[buffer(0)]], device half* Out [[buffer(1)]], device float* Sums [[buffer(2)]], TG_ARGS) {
+    const uint idx = tgid * nsg + sgid, t = idx / (IS / 128);
+    const int at = idx % (IS / 128) * 128;
+    device const float4* p = (device const float4*)(P + (size_t)t * 2 * IS + at);
+    const float4 g = p[lane], u = p[IS / 4 + lane];
+    put_input(Out + (size_t)t * IS, Sums + (size_t)t * (IS / 64), at, g * sig(g) * u * kAct, lane);
+}
+
+#define SIZES(HIDDEN, INTER) INST("norm_" #HIDDEN, norm_in<HIDDEN>) INST("act_" #INTER, act_in<INTER>)
+SIZES(6656, 19968)
+SIZES(2048, 6144)
+
+// Rotary positions: dims i and i + 64 of a head, v and w, turn by pos times Freq[i].
+inline float4 rotate_in(float4 v, float4 w, uint lane, float pos, device const float4* Freq) {
+    float4 c;
+    const float4 s = precise::sincos(pos * Freq[lane & 15], c);
+    return lane < 16 ? v * c - w * s : v * c + w * s;
+}
+
+inline simdgroup_float8x8 widen(simdgroup_half8x8 h) {
+    simdgroup_float8x8 a;
+    reinterpret_cast<thread float2&>(a) = float2(reinterpret_cast<thread half2&>(h));
+    return a;
+}
+

@@ -40,22 +40,24 @@ void Qwen4::readStepRows(const Ngram* tok, int first, int n) {
             ngramRows(L.ple, tok[t - first], rows + m * 16);
             missing[m++] = t;
         }
-        // All reads are queued before the first row is touched, so a cold one
-        // costs ~9 us instead of ~110 us of serial page faults.
-        for (int i = 0; i < m * 16; i++)
-            for (const uint8_t* p : {rows[i].w, rows[i].s, rows[i].b}) {
+        // All reads of a token are queued before its first row is touched, so a cold one
+        // costs ~9 us instead of ~110 us of serial page faults. The GPU waits for a pass
+        // with many drafts meanwhile, so several cores share them.
+        auto read = [&](int k) {
+            for (int i = k * 16; i < (k + 1) * 16; i++) for (const uint8_t* p : {rows[i].w, rows[i].s, rows[i].b}) {
                 radvisory a{(off_t)(p - rows[i].base), 64};
                 fcntl(rows[i].fd, F_RDADVISE, &a);
             }
-        for (int k = 0; k < m; k++) {
             uint8_t* out = (uint8_t*)me().in.rows.host() + missing[k] * 16 * 80;
             for (const NgramRow* r = rows + k * 16; r < rows + (k + 1) * 16; r++, out += 80) {
                 memcpy(out, r->w, 64);
                 memcpy(out + 64, r->s, 8);
                 memcpy(out + 72, r->b, 8);
             }
-            me().stepRows[missing[k]] = tok[missing[k] - first];
-        }
+        };
+        if (m < 3) for (int k = 0; k < m; k++) read(k);
+        else dispatch_apply(m, DISPATCH_APPLY_AUTO, ^(size_t k) { read((int)k); });
+        for (int k = 0; k < m; k++) me().stepRows[missing[k]] = tok[missing[k] - first];
     }
 }
 

@@ -70,7 +70,7 @@ void printUsage() {
            "  --effort E    reasoning effort: xhigh, high, medium, low, off (--no-think)\n"
            "  --max N  --temp T  --topk K  --topp P  --seed S  --greedy   sampling\n"
            "  --draft K     most tokens drafted per pass, 1 to 7; 0: no drafts\n"
-           "  --draft-model DIR   for Muse Glimmer; without it, one that fits is looked for\n"
+           "  --draft-model DIR   without it, one that fits the model is looked for\n"
            "  --no-ane      read prompts with the GPU alone: 2 GB less memory, but slower\n"
            "  --idle MIN    server: free the model's memory after MIN idle minutes (default 30), 0: never\n"
            "  --lazy        server: load the model with the first request\n"

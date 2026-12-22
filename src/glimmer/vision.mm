@@ -1,5 +1,5 @@
 #include "glimmer/vision.h"
-#include "glimmer/dense_ops.h"
+#include "glimmer/shapes.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>

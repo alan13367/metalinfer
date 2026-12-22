@@ -39,13 +39,21 @@ Family familyOfDir(const std::string& dir) {
     }
 }
 
-bool isGlimmerDraft(const Json& config, const Json& target) {
+bool isDraftOf(const Json& config, const Json& target) {
     const Json *arch = config.find("architectures"), *d = config.find("dflash_config"), *q = config.find("quantization"), *t = target.find("text_config");
-    if (!arch || !arch->size() || (*arch)[0].asStr() != "DFlash2DraftModel" || !d || !q || !t) return false;
+    if (!arch || !arch->size() || (*arch)[0].asStr() != "DFlash2DraftModel" || !d || !t) return false;
     for (const char* key : {"hidden_size", "vocab_size"}) if (intOf(config, key) != intOf(*t, key)) return false;
-    const int bits = intOf(*q, "bits");
-    return intOf(config, "num_target_layers") == intOf(*t, "num_hidden_layers") && intOf(config, "intermediate_size") == 19968 &&
-           intOf(config, "num_attention_heads") == 32 && intOf(config, "num_key_value_heads") == 8 && intOf(config, "head_dim") == 128 &&
+    const bool large = familyOf(target) == Family::Glimmer;
+    if (!large && familyOf(target) != Family::Qwen4) return false;
+    auto is = [&](const char* key, int glimmer, int qwen4) { return intOf(config, key) == (large ? glimmer : qwen4); };
+    // Without the key, the number of layers has to fit those it wants to see.
+    const Json *depth = config.find("num_target_layers"), *causal = config.find("is_causal"), *layers = d->find("target_layer_ids");
+    if (depth && depth->type == Json::Num && depth->asInt() != intOf(*t, "num_hidden_layers")) return false;
+    if (layers) for (int l : layers->asInts()) if (l + 1 >= intOf(*t, "num_hidden_layers")) return false;
+    // Plain bf16, or 4 to 6 bits in groups of 64.
+    if (q && (intOf(*q, "bits") < 4 || intOf(*q, "bits") > 6 || intOf(*q, "group_size") != 64)) return false;
+    return is("intermediate_size", 19968, 6144) && is("num_attention_heads", 32, 16) && is("num_key_value_heads", 8, 2) &&
+           (causal && causal->type == Json::Bool && causal->asBool()) == !large && intOf(config, "head_dim") == 128 &&
            intOf(*d, "conv_kernel_size") == 2 && intOf(*d, "conv_group_size") == 16 && intOf(*d, "selector_rank") == 256 &&
-           intOf(*d, "selector_top_k") == 16 && intOf(*d, "block_size") >= 8 && bits >= 4 && bits <= 6 && intOf(*q, "group_size") == 64;
+           intOf(*d, "selector_top_k") == 16 && intOf(*d, "block_size") >= 8;
 }

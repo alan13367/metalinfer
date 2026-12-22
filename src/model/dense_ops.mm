@@ -1,4 +1,4 @@
-#include "glimmer/dense_ops.h"
+#include "model/dense_ops.h"
 #include <algorithm>
 
 void DenseOps::load() {
@@ -11,7 +11,7 @@ void DenseOps::load() {
 
 void DenseOps::run(Cmd& c, const Dense& d, MBuf x, MBuf sums, MBuf y, int stride, int T) const {
     const Set& k = of[d.bits - 4];
-    const bool wide = d.K == glimmer::kInter, narrow = d.K == glimmer::kQ;
+    const bool wide = d.K == 19968, narrow = d.K <= 4096;   // the MLP of Muse Glimmer; the queries of all
     auto tiles = [&](Pipe p, int first, int n, int rows, int simds) {   // a threadgroup computes `rows` rows
         c.bind(p, {d.w, d.e, d.sb, x.at((size_t)first * d.K * kHalf), sums.at((size_t)first * (d.K / 64) * F), y.at((size_t)first * stride * F)},
                {d.K, stride});
@@ -22,7 +22,7 @@ void DenseOps::run(Cmd& c, const Dense& d, MBuf x, MBuf sums, MBuf y, int stride
     const int big = (T + 7) / 32, rest = std::max(0, T - big * 32);
     if (big) tiles(k.many, 0, big, 64, 1);
     if (!rest) return;
-    // 4096 columns are too few to split 64 rows at a time.
+    // Up to 4096 columns are too few to split 64 rows at a time.
     if (wide) tiles(k.stepWide, big * 32, (rest + 7) / 8, 32, 8);
     else if (narrow) tiles(k.stepO, big * 32, (rest + 7) / 8, 32, 4);
     else tiles(k.step, big * 32, (rest + 7) / 8, 64, 4);
