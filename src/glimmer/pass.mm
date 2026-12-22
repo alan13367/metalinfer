@@ -33,7 +33,7 @@ void Glimmer::encodeLayer(Cmd& c, int li, int T, const Spans& spans, bool cacheO
     for (const auto& n : spans)
         c.run(many ? ps.attnMany : ps.attnStep, {s.q.at((size_t)n.first * kQ * kHalf), cache(n.lane, true), cache(n.lane, false), s.p.at((size_t)n.first * kProj * F),
                                                  s.y.at((size_t)n.first * kQ * kHalf), s.ySums.at((size_t)n.first * kQ / 64 * F)},
-              {n.at, all ? 0 : kWindow, mask, live[n.lane].depth, live[n.lane].sees}, (size_t)n.T * (many ? 2 : 4), many ? 1 : 4);
+              {n.at, all ? 0 : kWindow, mask, live[n.lane].depth, live[n.lane].sees}, many ? (size_t)(n.T + 7) / 8 * 2 : (size_t)n.T * 4, many ? 8 : 4);
     c.barrier();
     ops.run(c, L.o, s.y, s.ySums, s.br, kHidden, T);
     c.barrier();

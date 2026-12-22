@@ -100,6 +100,8 @@ The kernels work on whole tiles, so the rows that fill up the last one hold what
 
 The same kernel serves both paths, with different tiles: 64 rows by 32 tokens for prompts, where it reaches 11.5 TFLOPS, and 8 tokens with several simdgroups per row for generation. One token has a kernel without matrix units, which gets its speed from memory alone.
 
+**Attention** of a prompt would be bound by memory in the layers that see everything: with 100,000 tokens of context, each token of a chunk needs 100 MB of keys and values per layer. So in `gl_attn_many` 8 tokens go through them together, one per simdgroup, and share a copy in threadgroup memory. Each of them stops at its own last key, because the ones after it may not be written yet.
+
 **Time.** A pass reads 15.8 GB, so one token takes 49 ms. Up to 8 tokens take 54 ms, and about 62 once the GPU has been busy for a while. That is why drafts always fill a pass.
 
 **Drafts** come from DFlash-2, a model of 5 layers. Unlike an MTP head it guesses a whole block at once: the last token and 7 masks go in, with the streams that the large model left after 5 of its layers as context, and 16 candidates come out for each place. A small table of which token follows which then scores them, on the CPU. A block takes 8 to 9 ms.

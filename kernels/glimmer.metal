@@ -225,8 +225,81 @@ kernel void gl_attn(device const half* Q [[buffer(0)]], device const half* Kc [[
     }
 }
 INST("gl_attn_step", gl_attn<2, 1, 4, true>)
-INST("gl_attn_many", gl_attn<2, 2, 1, false>)
 INST("df_attn", gl_attn<8, 1, 4, false>)
+
+// The same as gl_attn_step for a chunk of a prompt. With a long context, reading the
+// keys and values takes longer than the arithmetic. So a threadgroup computes MT tokens
+// for one key/value head, one per simdgroup, and copies KB blocks of 8 keys at a time
+// to threadgroup memory, where all of them read. grid = (tokens / MT, rounded up) * 2
+constant int MT = 8, KB = 4;
+kernel void gl_attn_many(device const half* Q [[buffer(0)]], device const half4* Kc [[buffer(1)]], device const half4* Vc [[buffer(2)]],
+                         device const float* P [[buffer(3)]], device half* Out [[buffer(4)]], device float* Sums [[buffer(5)]],
+                         constant int& pos [[buffer(6)]], constant int& window [[buffer(7)]], constant int& mask [[buffer(8)]], TG_ARGS) {
+    const int kvh = tgid % 2, t0 = tgid / 2 * MT, t = t0 + sgid;
+    const int n = pos + t + 1, lo = window ? max(0, n - window) : 0;   // what this token sees
+    const int last = pos + t0 + MT, first = window ? max(0, pos + t0 + 1 - window) : 0;   // and what any of them does
+    const int2 f = frag(lane);
+    device const half* q = Q + ((size_t)t * 32 + kvh * 16) * 128;
+    threadgroup half4 kv[2][KB * 8][32];
+    simdgroup_float8x8 o[2][16];
+    float l[2] = {0, 0};
+    UNROLL for (int i = 0; i < 2; ++i) UNROLL for (int d = 0; d < 16; ++d) o[i][d] = simdgroup_float8x8(0);
+    for (int b0 = first / 8; b0 * 8 < last; b0 += KB) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int r = sgid; r < KB * 8 && b0 * 8 + r / 8 * 8 < last; r += nsg) {
+            const size_t at = ((size_t)((b0 * 8 + r) & mask) * 2 + kvh) * 32 + lane;
+            kv[0][r][lane] = Kc[at];
+            kv[1][r][lane] = Vc[at];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int c = 0; c < KB; ++c) {
+            const int2 key = (b0 + c) * 8 + f.y + int2(0, 1);
+            if ((b0 + c) * 8 >= n) break;   // later keys may not even be written yet
+            simdgroup_float8x8 s[2] = {simdgroup_float8x8(0), simdgroup_float8x8(0)};
+            UNROLL for (int d = 0; d < 16; ++d) {
+                simdgroup_half8x8 kt, qt;
+                simdgroup_load(kt, (threadgroup const half*)kv[0][c * 8] + d * 8, 128, ulong2(0, 0), true);
+                const simdgroup_float8x8 k = widen(kt);
+                UNROLL for (int i = 0; i < 2; ++i) {
+                    simdgroup_load(qt, q + i * 1024 + d * 8, 128);
+                    simdgroup_multiply_accumulate(s[i], widen(qt), k, s[i]);
+                }
+            }
+            const bool2 seen = key >= lo && key < n;
+            UNROLL for (int i = 0; i < 2; ++i) {
+                thread float2& z = reinterpret_cast<thread float2&>(s[i]);
+                z = select(float2(0), exp(z * 0.08838834764831845f), seen);
+                l[i] += z.x + z.y;
+            }
+            UNROLL for (int d = 0; d < 16; ++d) {
+                simdgroup_half8x8 vt;
+                simdgroup_load(vt, (threadgroup const half*)kv[1][c * 8] + d * 8, 128);
+                const simdgroup_float8x8 v = widen(vt);
+                UNROLL for (int i = 0; i < 2; ++i) simdgroup_multiply_accumulate(o[i][d], s[i], v, o[i][d]);
+            }
+        }
+    }
+    // The memory of the keys and values has room for 8 rows of 4 simdgroups at a time.
+    threadgroup float4* row = (threadgroup float4*)kv + sgid % 4 * 256;
+    for (uint turn = 0; turn < nsg; turn += 4) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sgid / 4 * 4 != turn) continue;
+        UNROLL for (int i = 0; i < 2; ++i) {   // else o would leave the registers
+            float z = l[i];
+            z += simd_shuffle_xor(z, 1);
+            z += simd_shuffle_xor(z, 8);
+            UNROLL for (int d = 0; d < 16; ++d) simdgroup_store(o[i][d], (threadgroup float*)row + d * 8, 128);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            for (int r = 0; r < 8; ++r) {
+                const int head = kvh * 16 + i * 8 + r;
+                float4 v = row[r * 32 + lane] / simd_max(f.x == r ? z : 0.0f);
+                v *= sig(((device const float4*)(P + (size_t)t * GP + 4096 + head * 128))[lane]);
+                put_input(Out + (size_t)t * 4096, Sums + (size_t)t * 64, head * 128, v, lane);
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
 
 // Keeps the stream after one of the 5 layers the draft model looks at. 13
 // threadgroups of 4 simdgroups per token.
