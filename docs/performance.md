@@ -73,6 +73,7 @@ With four requests a round of Glimmer takes about 117 ms: 68 for the pass, 37 fo
 | Glimmer: matrices on the Neural Engine in the checkpoint's own format, int4 with a scale per 64 columns | runs on the CPU, like int8 per 64 |
 | Glimmer: 4,096 or 4,608 of the 19,968 neurons of each MLP on the CPU's matrix units (Accelerate) | 224 and 220 instead of 198 tok/s for 2,200 tokens, one run each. A run with 5,120 neurons, more than its buffers held, never came back from the GPU and froze the Mac. The overflow alone crashes instead of hanging, so the cause is not known |
 | Glimmer: matrices on the Neural Engine in pieces of 64 columns, int4, so that each piece has one scale per row | runs there and is exact, but at 1.75 TFLOPS, against 10.3 for whole rows with one scale: it has to add up 104 partial results |
+| Glimmer: 20% of the matrices on the Neural Engine in int8, one scale per row | not built: by calculation at most 25% faster for short prompts and 16% at 100,000 tokens, but 5.4 GB more memory, too much next to 19 GB of model on a Mac with 36 GB |
 | Glimmer: attention of prompts where 8 tokens read the same keys in step, without copying them to threadgroup memory | 100 to 104 instead of 84 ms per layer at 100,000 tokens |
 | Glimmer: the same with the simdgroups of a threadgroup sharing the keys first and the columns of the values after | 92 ms at best |
 | Glimmer: the same with two blocks of keys per read of the queries | 87 ms |
