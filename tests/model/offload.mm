@@ -120,8 +120,8 @@ int main(int argc, char** argv) {
             int same = 0;
             compare(first, same);
             for (int i = 0; i < kAfter; i++) {
-                m.step(in + n + i, 1);
-                m.commit(1);
+                m.step(in + n + i, 1, nullptr);
+                m.commit(1, nullptr);
                 compare(later, same);
             }
             if (!ane) continue;

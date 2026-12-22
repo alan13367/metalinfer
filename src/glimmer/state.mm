@@ -17,21 +17,33 @@ void Glimmer::allocState() {
     s.y = al(T * kQ * kHalf); s.ySums = al(T * kQ / 64 * F);
     s.br = al(T * kHidden * F);
     s.logits = al((size_t)kStep * nVocab * F);
-    s.ids = al(T * sizeof(int)); s.stepIds = al(kStep * sizeof(int)); s.par = al(sizeof(int));
-    s.depth = al(kStep * sizeof(int)); s.sees = al(kStep * sizeof(int)); s.line = al(T * sizeof(int));
+    s.ids = al(T * sizeof(int)); s.stepIds = al(kStep * sizeof(int));
+    s.line = al(T * sizeof(int));
     for (size_t i = 0; i < T; i++) ((int*)s.line.host())[i] = (int)i;
-    ringK.resize(layers.size());
-    ringV.resize(layers.size());
+    if (speculate) drafter.allocState(kChunk);
+    enterLane();
+}
+
+void Glimmer::enterLane() {
+    if (speculate) drafter.use(on);
+    Live& l = live[on];
+    if (l.par.valid()) return;
+    auto al = [](size_t bytes) { return Metal::get().allocNow(bytes); };
+    l.depth = al(kStep * sizeof(int));
+    l.sees = al(kStep * sizeof(int));
+    l.ringK.resize(layers.size());
+    l.ringV.resize(layers.size());
     for (size_t i = 0; i < layers.size(); i++) {
         if (full[i]) continue;
-        ringK[i] = al(kRing * kVec);
-        ringV[i] = al(kRing * kVec);
+        l.ringK[i] = al(kRing * kVec);
+        l.ringV[i] = al(kRing * kVec);
     }
-    if (speculate) drafter.allocState(kChunk);
+    l.par = al(sizeof(int));   // last: it says that the rest is there
 }
 
 void Glimmer::dropAhead() {
-    for (Ahead& a : ahead) a = {};
+    for (Live& l : live) for (Ahead& a : l.ahead) a = {};
+    together = {};
     drafter.drop();
 }
 
@@ -79,11 +91,11 @@ void Glimmer::moveState(int from, int to) {
         memcpy((char*)b.host() + base + (to & mask) * vec, (const char*)b.host() + base + (from & mask) * vec, vec);
     };
     for (size_t i = 0; i < layers.size(); i++) {
-        move(full[i] ? seq->k[i] : ringK[i], 0, kVec, full[i] ? INT_MAX : kRing - 1);
-        move(full[i] ? seq->v[i] : ringV[i], 0, kVec, full[i] ? INT_MAX : kRing - 1);
+        move(full[i] ? seq->k[i] : live[on].ringK[i], 0, kVec, full[i] ? INT_MAX : kRing - 1);
+        move(full[i] ? seq->v[i] : live[on].ringV[i], 0, kVec, full[i] ? INT_MAX : kRing - 1);
     }
     for (int i = 0; speculate && i < GlimmerDrafter::kLayers; i++)
-        for (const MBuf& b : {drafter.ringK, drafter.ringV}) move(b, (size_t)i * kRing * GlimmerDrafter::kVec, GlimmerDrafter::kVec, kRing - 1);
+        for (const MBuf& b : {drafter.ringK(), drafter.ringV()}) move(b, (size_t)i * kRing * GlimmerDrafter::kVec, GlimmerDrafter::kVec, kRing - 1);
     seq->history[to] = seq->history[from];
 }
 
@@ -101,13 +113,13 @@ template <class Fn> void Glimmer::statePieces(int at, Fn f) const {
     };
     for (size_t i = 0; i < layers.size(); i++) {
         if (full[i]) continue;
-        ring(ringK[i], 0, kVec);
-        ring(ringV[i], 0, kVec);
+        ring(live[on].ringK[i], 0, kVec);
+        ring(live[on].ringV[i], 0, kVec);
     }
     if (!speculate) return;
     for (int i = 0; i < GlimmerDrafter::kLayers; i++) {
-        ring(drafter.ringK, (size_t)i * kRing * GlimmerDrafter::kVec, GlimmerDrafter::kVec);
-        ring(drafter.ringV, (size_t)i * kRing * GlimmerDrafter::kVec, GlimmerDrafter::kVec);
+        ring(drafter.ringK(), (size_t)i * kRing * GlimmerDrafter::kVec, GlimmerDrafter::kVec);
+        ring(drafter.ringV(), (size_t)i * kRing * GlimmerDrafter::kVec, GlimmerDrafter::kVec);
     }
 }
 

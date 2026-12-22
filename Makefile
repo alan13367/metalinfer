@@ -12,7 +12,8 @@ KERNELS := $(addprefix kernels/,common.metal matvec.metal matmul.metal hyper_con
 
 SRCS := $(wildcard src/*/*.cpp src/*/*.mm)
 OBJS := $(patsubst src/%,$(BUILD)/%.o,$(SRCS)) $(BUILD)/kernels.o
-UNIT_TESTS := $(patsubst tests/unit/%.cpp,$(BUILD)/tests/%,$(wildcard tests/unit/*.cpp))
+UNIT_TESTS := $(patsubst tests/unit/%.cpp,$(BUILD)/tests/%,$(wildcard tests/unit/*.cpp)) \
+              $(patsubst tests/unit/%.mm,$(BUILD)/tests/%,$(wildcard tests/unit/*.mm))
 MODEL_TESTS := $(patsubst tests/model/%.mm,$(BUILD)/tests/%,$(wildcard tests/model/*.mm))
 
 all: metalinfer
@@ -50,6 +51,10 @@ model-tests: $(MODEL_TESTS)
 $(BUILD)/tests/%: tests/unit/%.cpp $(OBJS)
 	@mkdir -p $(@D)
 	$(CXX) $(CXXFLAGS) -Itests $< $(OBJS) -o $@ $(LDLIBS)
+
+$(BUILD)/tests/%: tests/unit/%.mm $(OBJS)
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(OBJCFLAGS) -Itests $< $(OBJS) -o $@ $(LDLIBS)
 
 $(BUILD)/tests/%: tests/model/%.mm $(OBJS)
 	@mkdir -p $(@D)

@@ -95,12 +95,12 @@ The engine was once called `qwen-mlx`. It still reads the settings saved under t
 
 ### What the server shows
 
-In a terminal, `metalinfer serve` shows the request it is working on, one line for each finished one, and the averages while it waits. **PP** is the speed of reading the prompt, without the cached part but with the time for new images, and **GEN** the speed of writing the reply. The text of conversations is never shown. The service writes the same numbers to its log as plain lines. `NO_COLOR=1` turns the colours off.
+In a terminal, `metalinfer serve` shows the request that has the model, how many others wait for it, one line for each finished one, and the averages while it waits. **PP** is the speed of reading the prompt, without the cached part but with the time for new images, and **GEN** the speed of writing the reply, both without the time in which only other requests were served. The text of conversations is never shown. The service writes the same numbers to its log as plain lines. `NO_COLOR=1` turns the colours off.
 
 ### Server notes
 
 - **There is no authentication.** The server only listens on localhost unless you pass `--host`.
-- Requests are answered one at a time, in order. Waiting requests get keep-alive messages.
+- Up to 4 requests are answered at the same time, such as those of several agents. Those that write their replies share the passes of the model, which is faster than one after the other. Prompts are read in turns: the request that had the model for the shortest time goes next, so a short question does not wait for a long prompt. Requests that begin alike wait until the first one has read that part. Each further request at the same time takes up to 0.4 GB, which is kept. Waiting requests get keep-alive messages.
 - A cancelled request keeps the part of the prompt it had already processed.
 - `reasoning_effort` takes `xhigh`, `high` (default), `medium`, `low` and `off`. Other common names are mapped to these, and `medium` is the same as `high` for Qwen4. Muse Glimmer may still think a little when it is `off` and there are tools.
 - Temperature, top-k and top-p come from the model's `generation_config.json` unless the request or the command line sets them.

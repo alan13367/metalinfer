@@ -30,14 +30,17 @@ struct Plan {
     }
 };
 
-int Drafter::propose(int* out, int* after, int most) {
+int Drafter::propose(int* out, int* after, int most, int sharers) {
     fromHead = fromRepeat = 0;
     std::iota(after, after + most, 0);
     if (maxDepth == 0 || most < 1) return 0;
     finder.add(text, (int)text.size() - 1);
     auto available = [&](const RepeatFinder::Match& r) { return r.length ? (int)text.size() - r.next : 0; };
 
-    Plan byHead{costs}, byRepeat{costs};
+    DraftCosts shared = costs;
+    shared.pass /= sharers;
+    shared.many /= sharers;
+    Plan byHead{shared}, byRepeat{shared};
     byHead.extend(1, byModel.chance(), false, std::min(maxDepth, most));
     const RepeatFinder::Match match = finder.find(text);
     if (match.length) byRepeat.extend(1, repeat[classOf(match.length)].chance(), true, std::min(most, available(match)));
@@ -62,6 +65,11 @@ int Drafter::propose(int* out, int* after, int most) {
     text.resize(size);
     matched = again.length;
     return fromHead + fromRepeat;
+}
+
+void Drafter::cut(int n) {
+    fromHead = std::min(fromHead, n);
+    fromRepeat = std::min(fromRepeat, n - fromHead);
 }
 
 void Drafter::result(int right) {

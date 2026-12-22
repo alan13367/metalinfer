@@ -25,9 +25,11 @@ public:
     /// Which of its inputs the stream after this layer is, or -1.
     int tapAfter(int layer) const;
     MBuf taps, tapSums;                      // [token][5][hidden]
-    /// Turns the streams of T tokens from position `at` on into context.
-    /// `depth`: their distances from there.
-    void encodeContext(Cmd& c, int T, Arg at, MBuf depth, MBuf fused, MBuf in, MBuf sums, MBuf p, MBuf ropeFreq);
+    /// Some tokens of a pass that belong to one lane. `depth`: their distances
+    /// from position `at`.
+    struct Span { int lane, first, T; Arg at; MBuf depth; };
+    /// Turns the streams of the T tokens of a pass into context.
+    void encodeContext(Cmd& c, int T, const std::vector<Span>& spans, MBuf fused, MBuf in, MBuf sums, MBuf p, MBuf ropeFreq);
 
     /// What a draft shares with the large model.
     struct Shared {
@@ -40,10 +42,11 @@ public:
     /// likeliest to be reached.
     int draft(int next, int* out, int* after, int k, const Dice& dice, int place, const Shared& shared);
     /// Forgets the pass encoded in advance.
-    void drop() { ready = false; ahead = {}; }
-
-    // [layer][position % kRing][8 heads][128], fp16
-    MBuf ringK, ringV;
+    void drop() { for (Live& l : live) { l.ready = false; l.ahead = {}; } }
+    /// Goes on with another lane.
+    void use(int lane);
+    MBuf ringK() const { return live[on].ringK; }
+    MBuf ringV() const { return live[on].ringV; }
     static constexpr size_t kVec = kKV * glimmer::kHeadDim * kHalf;
 
 private:
@@ -62,8 +65,12 @@ private:
     DenseOps ops;
     struct Pipes { Pipe embed, norm, act, context, prep, attn, before, after, rank; } ps;
     struct { MBuf ids, dyn, in2, sums2, logits, rank; } s;
-    Cmd ahead;
-    bool ready = false;
+    struct Live {
+        MBuf ringK, ringV;   // [layer][position % kRing][8 heads][128], fp16
+        Cmd ahead;
+        bool ready = false;
+    } live[4];
+    int on = 0;
 
     void encode(Cmd& c, const Shared& shared);
     /// Picks the drafts from what the GPU left in logits and rank.

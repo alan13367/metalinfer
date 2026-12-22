@@ -15,46 +15,167 @@ static int common(const Sequence& seq, const std::vector<int>& prompt, const std
 }
 
 SessionCache::~SessionCache() {
-    for (auto& s : sessions) {
-        m.detach(&s->seq);
-        s->seq.release();
-    }
+    while (sessions.size()) remove(sessions.back().get());
+    m.use(0);
     for (auto& b : blobs) Metal::get().release(*b);
 }
 
+void SessionCache::unload(Session* s) {
+    if (s->lane < 0) return;
+    const int was = m.lane();
+    m.use(s->lane);
+    m.detach(&s->seq);
+    m.use(was);
+    live[s->lane] = nullptr;
+    s->lane = -1;
+}
+
+void SessionCache::remove(Session* s) {
+    unload(s);
+    s->seq.release();
+    sessions.erase(std::find_if(sessions.begin(), sessions.end(), [&](auto& x) { return x.get() == s; }));
+}
+
+int SessionCache::resumable(const Session& s, int limit) const {
+    int at = s.lane >= 0 && !s.busy && s.size() <= limit ? s.size() : 0;
+    for (auto& sn : s.snaps) if (sn.pos <= limit) at = std::max(at, sn.pos);
+    return at;
+}
+
+SessionCache::Entry SessionCache::entry(const std::vector<int>& prompt, const std::vector<ImageSpan>& images) const {
+    const int last = (int)prompt.size() - 1;
+    size_t room = prompt.size();
+    int busy = 0, have = 0;
+    for (auto& s : sessions) {
+        have = std::max(have, resumable(*s, std::min(common(s->seq, prompt, images), last)));
+        if (!s->busy) continue;
+        busy++;
+        room += std::max((size_t)s->seq.cap, s->goal.history.size());
+    }
+    if (!busy) return Entry::kNow;
+    if (busy >= limits.together || room > (size_t)m.maxContext() + limits.spareTokens) return Entry::kFull;
+    for (auto& s : sessions) {
+        if (!s->busy) continue;
+        const int shared = std::min(common(s->goal, prompt, images), last);
+        // In the middle of a prefill the history already has the whole prompt.
+        const int done = m.attached() == &s->seq ? m.position() : s->size();
+        for (int k : s->marks) if (k <= shared && k > done && k - have >= 512) return Entry::kLater;
+    }
+    return Entry::kNow;
+}
+
+SessionCache::Use::~Use() {
+    if (s) s->busy = false;
+}
+
+bool SessionCache::Use::yield() {
+    if (!s || !relay.due || !relay.due()) return wanted;
+    const double t0 = nowSec();
+    wanted &= relay.pass();
+    cache.m.use(s->lane);
+    away += nowSec() - t0;
+    return wanted;
+}
+
+SessionCache::Use::Room SessionCache::Use::room() const {
+    if (!relay.writers) return {1, Model::kStep};
+    const auto [n, i] = relay.writers();
+    return {n, Model::kStep * (i + 1) / n - Model::kStep * i / n};
+}
+
+int SessionCache::Use::step(const int* ids, int T, const int* after) {
+    Model& m = cache.m;
+    if (!relay.share) {
+        m.step(ids, T, after);
+        return 0;
+    }
+    SharedStep mine{.part = {s->lane, ids, T, after}, .error = {}};
+    const double t0 = nowSec();
+    wanted &= relay.share(mine, [&m](const std::vector<SharedStep*>& all) {
+        // Together they are too long if a request has begun to write since the first
+        // of them was made. Then some drafts are left out.
+        const int most = Model::kStep / (int)all.size();
+        int total = 0;
+        for (const SharedStep* x : all) total += x->part.T;
+        std::vector<Model::Part> parts;
+        int first = 0;
+        for (SharedStep* x : all) {
+            if (total > Model::kStep) x->part.T = std::min(x->part.T, most);
+            x->first = first;
+            first += x->part.T;
+            parts.push_back(x->part);
+        }
+        const double begun = nowSec();
+        std::exception_ptr error;
+        try {
+            if (parts.size() > 1) m.stepAll(parts);
+            else {
+                m.use(parts[0].lane);
+                m.step(parts[0].ids, parts[0].T, parts[0].after);
+            }
+        } catch (...) {
+            error = std::current_exception();
+        }
+        for (SharedStep* x : all) {
+            x->sec = nowSec() - begun;
+            x->error = error;
+        }
+    });
+    m.use(s->lane);
+    away += nowSec() - t0 - mine.sec;
+    if (mine.error) std::rethrow_exception(mine.error);
+    ran = mine.part.T;
+    return mine.first;
+}
+
+void SessionCache::Use::drop() {
+    if (s) cache.remove(s);
+    s = nullptr;
+}
+
 SessionCache::Start SessionCache::start(const std::vector<int>& prompt, std::vector<int> marks, const std::function<bool(int, int)>& progress,
-                                        const std::vector<ImageSpan>& images) {
+                                        const std::vector<ImageSpan>& images, Use* use) {
     const int N = (int)prompt.size();
     check(N > 0 && N <= m.maxContext(), "prompt too long");
     // At least the last token must run to produce logits.
     Session* best = nullptr;
     int from = 0;
     for (auto& s : sessions) {
-        const int shared = common(s->seq, prompt, images), limit = std::min(shared, N - 1);
-        int at = s.get() == live && m.position() <= limit ? m.position() : 0;
-        for (auto& sn : s->snaps) if (sn.pos <= limit) at = std::max(at, sn.pos);
+        const int at = resumable(*s, std::min(common(s->seq, prompt, images), N - 1));
         if (at > from || (at && at == from && s->used > best->used)) { best = s.get(); from = at; }
     }
     // Continuing in place drops everything after `from`. If that would lose
-    // much of another conversation, branch off a copy instead.
+    // much of another conversation, or one that is under way, branch off a copy instead.
     Session* s = best;
-    if (!s || (from < s->prompt - 1 && s->size() - from > 1024 && s->seq.cap + N <= m.maxContext() + limits.spareTokens)) {
+    if (!s || s->busy || (from < s->prompt - 1 && s->size() - from > 1024 && s->seq.cap + N <= m.maxContext() + limits.spareTokens)) {
         sessions.emplace_back(new Session);
         s = sessions.back().get();
     }
     s->used = ++clock;
     if (best) best->used = clock;
+    if (use) use->s = s;
+    s->busy = true;
+    // Whoever has no `use` is alone.
+    struct Idle { Session* s; ~Idle() { if (s) s->busy = false; } } idle{use ? nullptr : s};
     makeRoom(s, best, N);
 
-    if (!(s == live && from == m.position())) {
+    int lane = s->lane;
+    for (int l = 0; lane < 0 && l < Model::kLanes; l++) if (!live[l] || !live[l]->busy) lane = l;
+    check(lane >= 0, "too many requests at once");
+    m.use(lane);
+    if (s->lane < 0 || from != m.position()) {
         // Hold on to the state we resume from: saving the live one may
         // push its snapshot out.
         Blob resume;
         if (from) for (auto& sn : best->snaps) if (sn.pos == from) resume = sn.blob;
         check(!from || resume, "missing snapshot");
-        if (live && live != s) saveLive();
+        if (live[lane] && live[lane] != s) {
+            saveLive();
+            live[lane]->lane = -1;
+        }
         m.attach(&s->seq);
-        live = s;
+        live[lane] = s;
+        s->lane = lane;
         if (s != best && from) {   // branch
             m.ensure(N + 64);
             s->seq.copyPrefix(best->seq, from);
@@ -70,6 +191,12 @@ SessionCache::Start SessionCache::start(const std::vector<int>& prompt, std::vec
     PrefillHooks h;
     marks.push_back(N - 1);   // where the next turn will pick up
     for (int k : marks) if (k > from && k < N) h.marks.push_back(k);
+    s->goal.cut(0);
+    s->marks.clear();
+    if (use) {
+        s->goal.append(prompt.data(), N, images);
+        s->marks = h.marks;
+    }
     h.snapshot = [&](int at) -> MBuf {
         const int last = s->snaps.empty() ? 0 : s->snaps.back().pos;
         const bool wanted = std::count(h.marks.begin(), h.marks.end(), at);
@@ -79,31 +206,33 @@ SessionCache::Start SessionCache::start(const std::vector<int>& prompt, std::vec
         s->snaps.push_back({at, b});
         return *b;
     };
-    if (progress) h.progress = [&](int at) { return progress(at - from, N - from); };
     if (progress) progress(0, N - from);
     Start r;
     r.reused = from;
-    r.ok = m.prefill(prompt.data() + from, N - from, &h, images);
+    for (bool again = true; again;) {
+        const int begun = m.position();
+        bool pause = false;
+        h.progress = [&](int at) {
+            if (progress && !progress(at - from, N - from)) return false;
+            // Not while pictures are looked at: each turn has to finish a chunk.
+            pause = use && at > begun && at < N && use->relay.due && use->relay.due();
+            return !pause;
+        };
+        r.ok = m.prefill(prompt.data() + begun, N - begun, &h, images);
+        again = !r.ok && pause && use->yield();
+    }
     while (s->snaps.size() && s->snaps.back().pos > m.position()) s->snaps.pop_back();
     if (!r.ok) s->prompt = m.position();
     return r;
 }
 
-void SessionCache::dropLive() {
-    Session* s = live;
-    live = nullptr;
-    if (!s) return;
-    m.detach(&s->seq);
-    s->seq.release();
-    sessions.erase(std::find_if(sessions.begin(), sessions.end(), [&](auto& x) { return x.get() == s; }));
-}
-
 void SessionCache::saveLive() {
-    const int last = live->snaps.empty() ? 0 : live->snaps.back().pos;
+    Session* s = live[m.lane()];
+    const int last = s->snaps.empty() ? 0 : s->snaps.back().pos;
     if (m.position() - last < 64) return;
-    if (Blob b = blob(live)) {
+    if (Blob b = blob(s)) {
         m.save(*b);
-        live->snaps.push_back({m.position(), b});
+        s->snaps.push_back({m.position(), b});
     }
 }
 
@@ -114,13 +243,10 @@ void SessionCache::makeRoom(Session* s, Session* keep, int N) {
         for (auto& x : sessions) {
             if (x.get() == s) continue;
             total += x->seq.cap;
-            if (x.get() != keep && (!old || x->used < old->used)) old = x.get();
+            if (x.get() != keep && !x->busy && (!old || x->used < old->used)) old = x.get();
         }
         if (!old || (total <= (size_t)m.maxContext() + limits.spareTokens && (int)sessions.size() <= limits.sessions)) return;
-        if (old == live) live = nullptr;
-        m.detach(&old->seq);
-        old->seq.release();
-        sessions.erase(std::find_if(sessions.begin(), sessions.end(), [&](auto& x) { return x.get() == old; }));
+        remove(old);
     }
 }
 

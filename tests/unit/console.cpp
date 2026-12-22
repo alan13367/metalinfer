@@ -19,6 +19,10 @@ static void serveOne(Console& c, const RequestStats& r) {
     c.progress(r.fresh / 2, r.fresh);
     usleep(250000);   // a few frames
     for (int i = 0; i < 20; i++) c.token(true);
+    const Console::Progress mine = c.pause();   // another request in between, which fails
+    c.reading(5);
+    c.failed("other");
+    c.resume(mine);
     c.calling("evil\033[2J\xC2\x9B" "1m");
     c.token(false);
     usleep(250000);
@@ -42,6 +46,7 @@ static void plain() {
     const std::string got(s, fread(s, 1, sizeof s, f));
     fclose(f);
     EXPECT_EQ(got, std::string("[serve] http://localhost:1/v1 (model M, context 4096)\n"
+                               "[serve] error: other\n"
                                "[serve] prompt 4772 (1000 cached, 3772 new in 2.0s = 1886 tok/s) | 573 tok in 3.0s = 191 tok/s | tool_calls\n"
                                "[serve] rejected: bad request\n"
                                "[serve] error: broken\n"));

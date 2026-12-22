@@ -39,9 +39,13 @@ struct DraftCosts {
 ///
 /// Tokens enter through prefill(), or through step() and commit(), a few at a
 /// time with the option to take the last ones back.
+///
+/// It has a live state for each of a few lanes, so that several sequences can
+/// share a pass. use() picks the lane that everything else is about.
 class Model {
 public:
     static constexpr int kStep = 8;       // tokens per step()
+    static constexpr int kLanes = 4;
 
     Model() = default;
     virtual ~Model() = default;
@@ -68,6 +72,18 @@ public:
     /// Number of tokens processed in the attached sequence.
     int position() const { return pos; }
     const std::vector<int>& history() const { return seq->history; }
+
+    /// Goes on with another lane. The first use of one takes memory for its state.
+    void use(int lane) {
+        if (lane == on) return;
+        check(lane >= 0 && lane < kLanes, "no such lane");
+        places[on] = {seq, pos};
+        on = lane;
+        seq = places[on].seq ? places[on].seq : &own[on];
+        pos = places[on].pos;
+        enterLane();
+    }
+    int lane() const { return on; }
 
     /// Empties the attached sequence.
     virtual void reset() = 0;
@@ -99,6 +115,11 @@ public:
     /// each follows the one before it.
     virtual void step(const int* ids, int T, const int* after = nullptr) = 0;
     virtual void commit(int accepted, const int* path = nullptr) = 0;
+    /// What one lane adds to a shared pass, as in step().
+    struct Part { int lane; const int* ids; int T; const int* after; };
+    /// step() for several lanes at once, with kStep tokens in total at most. The
+    /// logits of all parts follow each other. Each lane then needs its commit().
+    virtual void stepAll(const std::vector<Part>& parts) = 0;
     /// Proposes up to k tokens to follow `next`, the token sampled from the
     /// current logits. Returns how many were written. The reply's tokens are picked
     /// with `dice`, and the first draft is number `place`. With `after`, a model that
@@ -122,7 +143,16 @@ public:
 protected:
     int nVocab = 0, maxSeq = 0;
     std::atomic<bool> weightsIn{false};
-    Sequence own;               // used unless attach() picks another
-    Sequence* seq = &own;
+    Sequence own[kLanes];       // used unless attach() picks another
+    Sequence* seq = &own[0];
     int pos = 0;
+    int on = 0;                 // the lane in use
+    /// The lane has changed.
+    virtual void enterLane() = 0;
+    /// Sequence and position of any lane.
+    Sequence* seqOf(int lane) const { return lane == on ? seq : places[lane].seq; }
+    int posOf(int lane) const { return lane == on ? pos : places[lane].pos; }
+
+private:
+    struct Place { Sequence* seq = nullptr; int pos = 0; } places[kLanes];
 };

@@ -26,14 +26,18 @@ void GlimmerDrafter::allocState(int chunk) {
     auto al = [](size_t bytes) { return MBuf(Metal::get().alloc(bytes)); };
     taps = al((size_t)chunk * kLayers * kHidden * kHalf);
     tapSums = al((size_t)chunk * kLayers * kHidden / 64 * F);
-    ringK = al((size_t)kLayers * kRing * kVec);
-    ringV = al((size_t)kLayers * kRing * kVec);
+    use(0);
     s.ids = al(kBlock * sizeof(int));
     s.dyn = al((size_t)kBlock * kDyn * F);
     s.in2 = al((size_t)kBlock * kHidden * kHalf);
     s.sums2 = al((size_t)kBlock * kHidden / 64 * F);
     s.logits = al((size_t)kBlock * nVocab * F);
     s.rank = al((size_t)kBlock * kRank * F);
+}
+
+void GlimmerDrafter::use(int lane) {
+    on = lane;
+    for (MBuf* b : {&live[on].ringK, &live[on].ringV}) if (!b->valid()) *b = Metal::get().allocNow((size_t)kLayers * kRing * kVec);
 }
 
 void GlimmerDrafter::loadWeights() {
@@ -78,7 +82,7 @@ int GlimmerDrafter::tapAfter(int layer) const {
     return -1;
 }
 
-void GlimmerDrafter::encodeContext(Cmd& c, int T, Arg at, MBuf depth, MBuf fused, MBuf in, MBuf sums, MBuf p, MBuf ropeFreq) {
+void GlimmerDrafter::encodeContext(Cmd& c, int T, const std::vector<Span>& spans, MBuf fused, MBuf in, MBuf sums, MBuf p, MBuf ropeFreq) {
     ops.run(c, w.fc, taps, tapSums, fused, kHidden, T);
     c.barrier();
     c.run(ps.norm, {fused, fused, w.hiddenNorm, w.hiddenNorm, in, sums}, {0}, T, 4);
@@ -89,7 +93,8 @@ void GlimmerDrafter::encodeContext(Cmd& c, int T, Arg at, MBuf depth, MBuf fused
         ops.run(c, w.layers[i].v, in, sums, p.at((size_t)(i * 2 + 1) * kv * F), stride, T);
     }
     c.barrier();
-    c.run(ps.context, {p, ropeFreq, w.kn, ringK, ringV}, {at, kRing - 1, depth}, (size_t)T * 10, 4);
+    for (const Span& n : spans)
+        c.run(ps.context, {p.at((size_t)n.first * stride * F), ropeFreq, w.kn, live[n.lane].ringK, live[n.lane].ringV}, {n.at, kRing - 1, n.depth}, (size_t)n.T * 10, 4);
 }
 
 void GlimmerDrafter::encode(Cmd& c, const Shared& m) {
@@ -113,7 +118,7 @@ void GlimmerDrafter::encode(Cmd& c, const Shared& m) {
     };
     for (int i = 0; i < kLayers; i++) {
         const Layer& L = w.layers[i];
-        const MBuf k = ringK.at((size_t)i * kRing * kVec), v = ringV.at((size_t)i * kRing * kVec);
+        const MBuf k = ringK().at((size_t)i * kRing * kVec), v = ringV().at((size_t)i * kRing * kVec);
         enter(L.attnConv, L.attnBase);
         ops.run(c, L.q, s.in2, s.sums2, m.p, stride, T);
         ops.run(c, L.k, s.in2, s.sums2, m.p.at(kQ * F), stride, T);
@@ -212,18 +217,19 @@ int GlimmerDrafter::grow(int next, int* out, int* after, int k, const Dice& dice
 }
 
 int GlimmerDrafter::draft(int next, int* out, int* after, int k, const Dice& dice, int place, const Shared& shared) {
+    Live& l = live[on];
     auto prepare = [&] {
-        ahead = Cmd();
-        ahead.begin();
-        encode(ahead, shared);
-        ahead.finish();
-        ready = true;
+        l.ahead = Cmd();
+        l.ahead.begin();
+        encode(l.ahead, shared);
+        l.ahead.finish();
+        l.ready = true;
     };
-    if (!ready) prepare();
+    if (!l.ready) prepare();
     int* ids = (int*)s.ids.host();
     std::fill(ids, ids + kBlock, mask);
     ids[0] = next;
-    Cmd c = ahead;
+    Cmd c = l.ahead;
     const double t0 = nowSec();
     c.commitSignal();
     prepare();

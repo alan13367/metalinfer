@@ -8,8 +8,8 @@
 #include <atomic>
 #include <string>
 
-/// OpenAI-compatible API. Every connection has its own thread; the model
-/// answers one request at a time, in order of arrival.
+/// OpenAI-compatible API. Every connection has its own thread. Several requests
+/// can be under way; they take turns with the model.
 class Server {
 public:
     /// `defaults` applies to what a request leaves open.

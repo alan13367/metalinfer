@@ -26,6 +26,8 @@ struct GenHooks {
     /// then after each new picture and every two to three seconds. Returning false
     /// then ends it.
     std::function<bool(int done, int total)> progress;
+    /// To share the model with other requests.
+    SessionCache::Relay relay;
 };
 
 /// Answers a prompt, reusing cached conversations.

@@ -9,7 +9,7 @@ Each layer only depends on the ones below it.
 ```
 main.cpp             picks the command
 cli/                 options, terminal chat, serve, background service, agent launcher, developer tools
-server/              HTTP, the OpenAI protocol, request queue
+server/              HTTP, the OpenAI protocol, turns of the requests
 engine/              conversation cache, sampling, speculative decoding loop
 qwen4/    glimmer/   the networks: weights, state, passes; one folder per family of models
 model/               what they have in common: the interface, the KV cache, the weight files
@@ -28,7 +28,7 @@ base/                errors, files, JSON, base64, SIMD helpers
 | `text/` | `family` recognises a checkpoint by its config.json · `tokenizer` · `chat_format` the interface to a family's conversation format · `qwen4_format`, `glimmer_format` write prompts · `qwen4_reply`, `glimmer_reply` take replies apart |
 | `engine/` | `session_cache` reuse between requests · `generate` the generation loop · `drafter` chooses the tokens to check · `repeat_finder` · `sampler` |
 | `cli/` | `models` finds and names models · `settings` the default model and port · `service` the launchd agent · `launch` runs a coding agent on the server |
-| `server/` | `http` transport · `chat_request` and `chat_reply` the two directions of the protocol · `server` puts them together · `console` what the terminal shows · `turn_queue`, `stop_filter` |
+| `server/` | `http` transport · `chat_request` and `chat_reply` the two directions of the protocol · `server` puts them together · `console` what the terminal shows · `turn_queue` who has the model, `stop_filter` |
 | `kernels/` | one file per building block, each with its step kernels first and its prefill kernels after. They are joined in the order the Makefile lists, embedded in the binary and compiled at startup. |
 
 ## Adding a family of models
@@ -138,6 +138,18 @@ From 2048 tokens on, the model attends to the 512 best blocks of 4 tokens per qu
 3. processes the rest, taking snapshots at the end of the system prompt, before the last user message, at the end of the prompt, and every 16,384 tokens.
 
 At most 12 snapshots are kept. The one that is cheapest to recompute goes first. Caches of the least recently used conversations are freed when the total exceeds one full context plus 65,536 tokens.
+
+## Several requests at once
+
+Up to 4 requests can be under way, each on a thread of its own. It holds a session, which the others neither continue nor free (`SessionCache::Use`), and a **lane** of the model. A lane has everything that belongs to one live sequence: position, recurrent state, rings, and the passes encoded in advance. `Model::use` picks the lane that all other functions are about. The first request always gets lane 0, and the memory of the others, 380 MB each for Qwen4 and 250 MB for Muse Glimmer, is taken when they are first needed.
+
+**Turns.** One thread uses the model at a time, and `TurnQueue` decides which. While a request reads its prompt, it asks after every chunk whether another one is due: one that had the model for at least half a second less. A new request starts at the least time that any other has had. It has to wait if 4 are under way or the caches would not fit, and also while another request is still reading a beginning that both have in common, so that this is only read once.
+
+**Shared passes.** A pass of 8 tokens takes much less time than several shorter ones, whether its tokens belong together or not. So requests that write their replies do not run their steps themselves. They divide the 8 places, draft, and hand in their tokens with `TurnQueue::share`. Once all have done so, the thread of one of them runs `Model::stepAll`, and each reads its logits in its next turn. Nothing else may run before all have, because it would overwrite the logits. Chunks of prompts go in between two such passes.
+
+In a shared pass the matrix products and the experts treat all tokens alike. Only attention, the linear recurrence with its convolution, and the n-gram layer run once per lane, on that lane's rows and caches. A request that writes alone uses the same passes as before.
+
+Prompts are not read in shared passes: they fill whole chunks already, and compute is the limit there.
 
 ## Memory while idle
 

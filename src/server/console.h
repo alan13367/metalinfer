@@ -24,12 +24,24 @@ struct RequestStats {
 };
 
 /// The server's side of the terminal: a banner, a line per request, and below
-/// them a line that follows the request being answered, or sums up the ones so
+/// them a line that follows the request that has the model, or sums up the ones so
 /// far. The speeds come first: PP for reading the prompt, GEN for writing the
 /// reply. Where nobody watches, as in the log of the service, it writes plain
 /// lines instead. Never shows what is in a conversation. Safe from any thread.
 class Console {
+    enum Phase { kNone, kLoading, kReading, kThinking, kWriting, kCalling };
+
 public:
+    /// How far a request has come.
+    struct Progress {
+    private:
+        friend Console;
+        Phase phase = kNone;
+        int prompt = 0, done = 0, total = 0, tokens = 0;
+        double began = 0, firstToken = 0, paused = 0;
+        std::vector<std::string> tools;
+    };
+
     /// Live if `out` is a terminal; in colour unless $NO_COLOR is set.
     explicit Console(FILE* out = stderr);
     ~Console();
@@ -52,21 +64,21 @@ public:
     void calling(const std::string& tool);    // it belongs to a tool call
     void finished(const RequestStats& r);
     void failed(const std::string& why);
+    /// Another request has the turn in between. The time does not count.
+    Progress pause();
+    void resume(const Progress& p);
 
-    std::atomic<int> waiting{0};              // requests in the queue
+    std::atomic<int> waiting{0};              // requests that do not have the turn
 
 private:
-    enum Phase { kNone, kLoading, kReading, kThinking, kWriting, kCalling };
     FILE* const out;
     bool live_ = false, colour = false;
 
     std::mutex mutex;   // of everything below
     std::condition_variable changed;
-    Phase phase = kNone;
+    Progress at;
     bool drawn = false, stop = false;
-    int prompt = 0, done = 0, total = 0, tokens = 0, frame = 0;
-    double began = 0, firstToken = 0;
-    std::vector<std::string> tools;
+    int frame = 0;
     struct Sum { long long tokens = 0; double sec = 0; } read, written;   // of all requests, where measurable
     long long promptTokens = 0, cachedTokens = 0;
     int served = 0;

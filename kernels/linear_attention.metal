@@ -34,6 +34,20 @@ kernel void gdn_proj(device const uchar* W [[buffer(0)]], device const uint* SB 
     }
 }
 
+// The convolution alone, in place, for the T tokens of one sequence in a pass
+// that several share. grid = 8192
+kernel void gdn_conv(device float* P [[buffer(0)]], device float* Ring [[buffer(1)]], device const float4* Cw [[buffer(2)]],
+                     constant int& pos [[buffer(3)]], constant int& T [[buffer(4)]], uint row [[thread_position_in_grid]]) {
+    float v[3 + 8];
+    UNROLL for (int i = 0; i < 3; ++i) v[i] = Ring[((pos - 3 + i) & (RING - 1)) * HC + row];
+    for (int t = 0; t < T; ++t) v[t + 3] = P[t * PG + row];
+    const float4 c = Cw[row];
+    for (int t = 0; t < T; ++t) {
+        Ring[((pos + t) & (RING - 1)) * HC + row] = v[t + 3];
+        P[t * PG + row] = silu(c.x * v[t] + c.y * v[t + 1] + c.z * v[t + 2] + c.w * v[t + 3]);
+    }
+}
+
 // Gates, q/k normalisation, recurrence and gated output norm for one value head
 // per threadgroup (512 threads, 8 value rows per simdgroup).
 //

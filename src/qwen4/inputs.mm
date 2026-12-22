@@ -36,7 +36,7 @@ void Qwen4::readStepRows(const Ngram* tok, int first, int n) {
         NgramRow rows[kStep * 16];
         int missing[kStep], m = 0;
         for (int t = first; t < first + n; t++) {
-            if (stepRows[t] == tok[t - first]) continue;
+            if (me().stepRows[t] == tok[t - first]) continue;
             ngramRows(L.ple, tok[t - first], rows + m * 16);
             missing[m++] = t;
         }
@@ -48,13 +48,13 @@ void Qwen4::readStepRows(const Ngram* tok, int first, int n) {
                 fcntl(rows[i].fd, F_RDADVISE, &a);
             }
         for (int k = 0; k < m; k++) {
-            uint8_t* out = (uint8_t*)in[kStepInputs].rows.host() + missing[k] * 16 * 80;
+            uint8_t* out = (uint8_t*)me().in.rows.host() + missing[k] * 16 * 80;
             for (const NgramRow* r = rows + k * 16; r < rows + (k + 1) * 16; r++, out += 80) {
                 memcpy(out, r->w, 64);
                 memcpy(out + 64, r->s, 8);
                 memcpy(out + 72, r->b, 8);
             }
-            stepRows[missing[k]] = tok[missing[k] - first];
+            me().stepRows[missing[k]] = tok[missing[k] - first];
         }
     }
 }

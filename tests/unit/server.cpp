@@ -3,6 +3,7 @@
 #include "server/stop_filter.h"
 #include "server/turn_queue.h"
 #include "expect.h"
+#include <atomic>
 #include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
@@ -74,25 +75,89 @@ static void http() {
     EXPECT_EQ(errorJson(400, "a\"b"), "{\"error\":{\"message\":\"a\\\"b\",\"type\":\"invalid_request_error\",\"code\":null}}");
 }
 
+typedef TurnQueue::Entry Entry;
+
+/// Requests that wait get their first turn in order, and one can leave.
 static void turns() {
     TurnQueue q;
     std::vector<int> order;
-    EXPECT_EQ(q.acquire([] { return true; }), true);
+    TurnQueue::Place first;
+    EXPECT_EQ(q.enterAlone(first), true);
+    TurnQueue::Place other;
+    EXPECT_EQ(q.enterAlone(other), false);
     std::vector<std::thread> t;
     for (int i = 0; i < 3; i++) {
         t.emplace_back([&, i] {
-            if (!q.acquire([i] { return i != 1; })) return;   // the second one leaves while waiting
+            TurnQueue::Place p;
+            if (!q.enter(p, [i] { return i != 1; })) return;   // the second one leaves while waiting
             order.push_back(i);
-            q.release();
+            q.leave(p);
         });
         usleep(50000);
     }
     usleep(2300000);   // `alive` is asked every two seconds
-    q.release();
+    q.leave(first);
     for (auto& x : t) x.join();
     EXPECT_EQ(order.size(), 2u);
     EXPECT_EQ(order[0], 0);
     EXPECT_EQ(order[1], 2);
+    EXPECT_EQ(q.enterAlone(first), true);
+    q.leave(first);
+}
+
+/// A long request lets a short one in between and gets its turn back.
+static void sharedTurns() {
+    TurnQueue q(0.02);
+    const auto yes = [] { return true; };
+    TurnQueue::Place longer;
+    EXPECT_EQ(q.enter(longer, yes), true);
+    usleep(30000);
+    EXPECT_EQ(q.due(longer), false);   // nobody else is there
+    std::atomic<bool> ended{false};
+    std::thread shorter([&] {
+        TurnQueue::Place p;
+        EXPECT_EQ(q.enter(p, yes), true);
+        usleep(5000);
+        EXPECT_EQ(q.due(p), false);   // its turn is still short
+        ended = true;
+        q.leave(p);
+    });
+    const double t0 = nowSec();
+    while (!q.due(longer) && nowSec() - t0 < 5) usleep(1000);
+    EXPECT_EQ(ended.load(), false);
+    EXPECT_EQ(q.pass(longer, yes), true);
+    EXPECT_EQ(ended.load(), true);
+    shorter.join();
+    q.leave(longer);
+}
+
+/// kLater lets the ones behind it pass, kFull does not.
+static void entries() {
+    for (const Entry e : {Entry::kLater, Entry::kFull}) {
+        TurnQueue q(0.01);
+        const auto yes = [] { return true; };
+        std::atomic<int> began{0};
+        std::atomic<bool> open{false};
+        TurnQueue::Place running;
+        EXPECT_EQ(q.enter(running, yes), true);
+        std::vector<std::thread> t;
+        for (int i = 0; i < 2; i++) {
+            t.emplace_back([&, i] {
+                TurnQueue::Place p;
+                if (i == 0) p.entry = [&] { return open ? Entry::kNow : e; };
+                q.enter(p, yes);
+                began |= 1 << i;
+                q.leave(p);
+            });
+            usleep(20000);
+        }
+        for (const double t0 = nowSec(); nowSec() - t0 < 0.1; usleep(1000)) if (q.due(running)) q.pass(running, yes);
+        EXPECT_EQ(began.load(), e == Entry::kLater ? 2 : 0);
+        open = true;
+        q.leave(running);
+        for (auto& x : t) x.join();
+        EXPECT_EQ(began.load(), 3);
+    }
 }
 
 int main() {
@@ -100,5 +165,7 @@ int main() {
     requests();
     http();
     turns();
+    sharedTurns();
+    entries();
     return finish("server");
 }

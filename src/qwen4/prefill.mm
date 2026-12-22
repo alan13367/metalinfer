@@ -31,9 +31,9 @@ void Qwen4::encodePle(Cmd& c, int li, int T, int at, bool write) {
     encodeTiled(c, qmm.proj, L.ple.proj.w, L.ple.proj.sb, s.plE, s.plP, 10240, 2048, 10240, T);
     if (write) c.run(ps.hcNorm, {s.x, s.br, s.dn, L.ahc.norm, s.nrm}, {1}, (size_t)T * 4, 8);
     c.barrier();
-    c.run(ps.pleGate, {s.plP, s.x, L.ple.nk, L.ple.nq, L.ple.nc, s.plG, pleRing}, {at, kPleRing}, (size_t)T * 4, 8);
+    c.run(ps.pleGate, {s.plP, s.x, L.ple.nk, L.ple.nq, L.ple.nc, s.plG, me().pleRing}, {at, kPleRing}, (size_t)T * 4, 8);
     c.barrier();
-    c.bind(ps.pleAdd, {s.x, s.plG, pleRing, L.ple.convW}, {at, kPleRing});
+    c.bind(ps.pleAdd, {s.x, s.plG, me().pleRing, L.ple.convW}, {at, kPleRing});
     c.threads(ps.pleAdd, 8192, T, 256);
     c.barrier();
 }
@@ -41,14 +41,14 @@ void Qwen4::encodePle(Cmd& c, int li, int T, int at, bool write) {
 /// Attention between its two matrices: from s.p to s.gy.
 void Qwen4::encodeMixer(Cmd& c, int li, int T, int at) {
     const LayerW& L = layers[li];
-    if (L.full) encodeAttn(c, li, T, at, at + T);
+    if (L.full) encodeAttn(c, li, {on, 0, T, at, at + T, {}});
     else {
-        c.bind(pf.conv, {s.p, gdnRing[li], L.gdn.convW, s.qkv}, {at});
+        c.bind(pf.conv, {s.p, me().gdnRing[li], L.gdn.convW, s.qkv}, {at});
         c.threads(pf.conv, 8192, T, 256);
         c.barrier();
-        c.bind(pf.ring, {s.p, gdnRing[li]}, {at, T});
+        c.bind(pf.ring, {s.p, me().gdnRing[li]}, {at, T});
         c.threads(pf.ring, 8192, 3, 256);
-        c.run(pf.gdn, {s.qkv, s.p, gdnState[li], L.gdn.aExp, L.gdn.dt, s.gy}, {T}, 32, 16);
+        c.run(pf.gdn, {s.qkv, s.p, me().gdnState[li], L.gdn.aExp, L.gdn.dt, s.gy}, {T}, 32, 16);
         c.barrier();
         c.run(pf.gnorm, {s.gy, s.p, L.gdn.normW}, {}, (size_t)T * 8, 4);
     }
@@ -164,13 +164,13 @@ bool Qwen4::prefill(const int* ids, int n, const PrefillHooks* hooks, const std:
             if (T <= kStep) {
                 if (busy) finish();
                 busy = false;
-                readInputs(in[kStepInputs], pos, T);
+                readInputs(me().in, pos, T);
                 setPassArgs();
                 c.begin();
-                encodeStep(c, T, pos + T, false);
+                encodeStep(c, me().in, T, {spanOf(on, 0, T, pos + T)}, false);
                 c.barrier();
-                replays = T;
-                replaySlot ^= 1;
+                me().replays = T;
+                me().replaySlot ^= 1;
                 encodeSettle(c);
                 start(i + 1, ends[i]);
             } else {
@@ -190,11 +190,11 @@ bool Qwen4::prefill(const int* ids, int n, const PrefillHooks* hooks, const std:
             }
             c.barrier();
             if (speculate && last) {
-                encodeHidden(c, s.x.at((size_t)(T - 1) * 8192 * F), pos + T - 1, 1);
+                encodeHidden(c, s.x.at((size_t)(T - 1) * 8192 * F), me().hidden, pos + T - 1, 1);
                 c.barrier();
             }
-            if (pairs) encodeMtp(c, s.x, in[T <= kStep ? kStepInputs : i % 3].ids.at(sizeof(int)), pairs, pos, false);
-            mtpPos = pos + pairs;
+            if (pairs) encodeMtp(c, s.x, (T <= kStep ? me().in : in[i % 3]).ids.at(sizeof(int)), pairs, pos, false);
+            me().mtpPos = pos + pairs;
             if (hooks && hooks->snapshot) {
                 MBuf blob = hooks->snapshot(ends[i]);
                 if (blob.valid()) encodeState(c, blob, ends[i], true);

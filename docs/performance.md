@@ -21,6 +21,26 @@ Muse Glimmer checks its 7 drafts as a tree instead of a chain. The passes take t
 | 300 tokens of new code, greedy | 4.35 | 4.92 |
 | Rewriting a file, where nearly all drafts are repetitions | 7.47 | 7.47 |
 
+## Several requests at once
+
+Through the server on AC power, one run each, against the version that answers one request after the other. Greedy, without reasoning; the agents get different short tasks at the same moment.
+
+| | Before | With turns and shared passes |
+|---|---|---|
+| Qwen4, 2 agents writing 250 tokens each | 3.44 s | 2.81 s |
+| Qwen4, 4 agents | 8.30 s, the last one begins after 5.9 s | 5.02 s, after 0.55 s |
+| Glimmer, 2 agents writing 120 tokens each | 5.39 s | 4.07 s |
+| Glimmer, 4 agents | 13.07 s, the last one begins after 8.6 s | 9.55 s, after 1.1 s |
+| Glimmer, 4 agents that only count to 25 | 5.05 s | 5.78 s |
+| Qwen4, first word of a short question 1 s after a prompt of 10,816 tokens | 7.20 s | 2.42 s |
+| The long prompt itself | 8.08 s | 8.96 s |
+| Glimmer, first word of a short question 1 s after a prompt of 1,216 tokens | 4.65 s | 1.71 s |
+| The long prompt itself | 5.52 s | 6.38 s |
+
+Text that is easy to guess, like counting, loses: a request alone gets 7 right drafts per pass, and one of four at most one. A pass of 8 unrelated tokens takes 19.7 ms with Qwen4, one of 4 takes 16.0 ms.
+
+With four requests a round of Glimmer takes about 117 ms: 68 for the pass, 37 for four runs of the draft model, 12 for the rest. Not tried: a draft for two of the four in each round, which would leave out half of the draft runs, by calculation 12% more.
+
 ## Rejected ideas
 
 | Rejected | Because |
@@ -42,4 +62,5 @@ Muse Glimmer checks its 7 drafts as a tree instead of a chain. The passes take t
 | Glimmer: prefill chunks of 1,024 instead of 512 tokens | no difference (172 to 181 tok/s either way) |
 | Glimmer: all tiles of tokens visiting the same rows together, to read weights from the cache | no difference |
 | Glimmer: matrices on the Neural Engine in the checkpoint's own format, int4 with a scale per 64 columns | runs on the CPU, like int8 per 64 |
+| Glimmer: 4,096 or 4,608 of the 19,968 neurons of each MLP on the CPU's matrix units (Accelerate) | 224 and 220 instead of 198 tok/s for 2,200 tokens, one run each. A run with 5,120 neurons, more than its buffers held, never came back from the GPU and froze the Mac. The overflow alone crashes instead of hanging, so the cause is not known |
 | Persistent grid with a contiguous row range per simdgroup | gained 5% on `proj` and 1.7% on `gdn_proj` but starved the wide kernels of simdgroups; net slower in `bench` |

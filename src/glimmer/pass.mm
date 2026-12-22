@@ -6,7 +6,7 @@
 
 using namespace glimmer;
 
-void Glimmer::encodeLayer(Cmd& c, int li, int T, Arg at, bool cacheOnly) {
+void Glimmer::encodeLayer(Cmd& c, int li, int T, const Spans& spans, bool cacheOnly) {
     const Layer& L = layers[li];
     // Adds the output of the layer before, whose MLP wrote it to s.br.
     const MBuf before = li ? layers[li - 1].postMlp : L.preAttn;
@@ -23,11 +23,17 @@ void Glimmer::encodeLayer(Cmd& c, int li, int T, Arg at, bool cacheOnly) {
     c.barrier();
     const bool all = full[li], many = T > kStep;
     const int mask = all ? 0x7fffffff : kRing - 1;
-    const MBuf k = all ? seq->k[li] : ringK[li], v = all ? seq->v[li] : ringV[li];
-    c.run(ps.prep, {s.p, ropeFreq, s.q, k, v}, {at, !all, mask, many ? s.line : s.depth}, (size_t)T * 17, 2);
+    // Only this part is about one sequence: each lane has its own caches.
+    auto cache = [&](int lane, bool keys) { return all ? (keys ? seqOf(lane)->k[li] : seqOf(lane)->v[li]) : (keys ? live[lane].ringK[li] : live[lane].ringV[li]); };
+    for (const auto& n : spans)
+        c.run(ps.prep, {s.p.at((size_t)n.first * kProj * F), ropeFreq, s.q.at((size_t)n.first * kQ * kHalf), cache(n.lane, true), cache(n.lane, false)},
+              {n.at, !all, mask, n.depth}, (size_t)n.T * 17, 2);
     c.barrier();
     if (cacheOnly) return;
-    c.run(many ? ps.attnMany : ps.attnStep, {s.q, k, v, s.p, s.y, s.ySums}, {at, all ? 0 : kWindow, mask, s.depth, s.sees}, (size_t)T * (many ? 2 : 4), many ? 1 : 4);
+    for (const auto& n : spans)
+        c.run(many ? ps.attnMany : ps.attnStep, {s.q.at((size_t)n.first * kQ * kHalf), cache(n.lane, true), cache(n.lane, false), s.p.at((size_t)n.first * kProj * F),
+                                                 s.y.at((size_t)n.first * kQ * kHalf), s.ySums.at((size_t)n.first * kQ / 64 * F)},
+              {n.at, all ? 0 : kWindow, mask, live[n.lane].depth, live[n.lane].sees}, (size_t)n.T * (many ? 2 : 4), many ? 1 : 4);
     c.barrier();
     ops.run(c, L.o, s.y, s.ySums, s.br, kHidden, T);
     c.barrier();
@@ -42,7 +48,7 @@ void Glimmer::encodeLayer(Cmd& c, int li, int T, Arg at, bool cacheOnly) {
     c.barrier();
 }
 
-void Glimmer::encodePass(Cmd& c, MBuf ids, int T, Arg at, int wanted, const std::vector<ImageSpan>& images) {
+void Glimmer::encodePass(Cmd& c, MBuf ids, int T, const Spans& spans, int wanted, const std::vector<ImageSpan>& images) {
     c.run(ps.embed, {embed.w, embed.sb, ids, s.x}, {embed.bits, 1}, T, 4);
     c.barrier();
     for (const ImageSpan& i : images) {
@@ -53,7 +59,7 @@ void Glimmer::encodePass(Cmd& c, MBuf ids, int T, Arg at, int wanted, const std:
     }
     c.barrier();
     for (size_t li = 0; li < layers.size(); li++) {
-        encodeLayer(c, (int)li, T, at, !wanted && li + 1 == layers.size());
+        encodeLayer(c, (int)li, T, spans, !wanted && li + 1 == layers.size());
         // Long passes run for seconds: in pieces, the screen gets its turn.
         if (T > kStep && li % 4 == 3 && !c.only) c.split();
     }
@@ -67,7 +73,7 @@ void Glimmer::encodePass(Cmd& c, MBuf ids, int T, Arg at, int wanted, const std:
         c.threads(ps.limit, nVocab / 4, wanted, 256);
         c.barrier();
     }
-    if (speculate) drafter.encodeContext(c, T, at, T > kStep ? s.line : s.depth, s.br, s.in, s.inSums, s.p, ropeFreq);
+    if (speculate) drafter.encodeContext(c, T, spans, s.br, s.in, s.inSums, s.p, ropeFreq);
 }
 
 bool Glimmer::look(const std::vector<ImageSpan>& images, int end, const PrefillHooks* hooks) {
@@ -97,7 +103,7 @@ bool Glimmer::prefill(const int* ids, int n, const PrefillHooks* hooks, const st
         memcpy(s.ids.host(), seq->history.data() + pos, T * sizeof(int));
         Cmd c;
         c.begin();
-        encodePass(c, s.ids, T, pos, e == end, images);
+        encodePass(c, s.ids, T, {{on, 0, T, pos, T > kStep ? s.line : live[on].depth}}, e == end, images);
         // The caches still hold the state at any place in this chunk, so it need not
         // end at the marks.
         if (hooks && hooks->snapshot) {
@@ -122,8 +128,8 @@ bool Glimmer::prefill(const int* ids, int n, const PrefillHooks* hooks, const st
 }
 
 void Glimmer::setTree(const int* after) {
-    int* depth = (int*)s.depth.host();
-    uint32_t* sees = (uint32_t*)s.sees.host();
+    int* depth = (int*)live[on].depth.host();
+    uint32_t* sees = (uint32_t*)live[on].sees.host();
     depth[0] = 0;
     sees[0] = 1;
     for (int t = 1; t < kStep; t++) {
@@ -133,12 +139,11 @@ void Glimmer::setTree(const int* after) {
     }
 }
 
-void Glimmer::step(const int* ids, int T, const int* after) {
+void Glimmer::take(const int* ids, int T, const int* after) {
     check(T >= 1 && T <= kStep && pos + T <= maxSeq + kStep, "bad step");
     ensure(pos + 3 * kStep);
     seq->cut(pos);
     seq->append(ids, T);
-    memcpy(s.stepIds.host(), ids, T * sizeof(int));
     setPos();
     int from[kStep];
     for (int t = 0; t < kStep; t++) {
@@ -146,17 +151,10 @@ void Glimmer::step(const int* ids, int T, const int* after) {
         check(t == 0 || (from[t] >= 0 && from[t] < t), "bad tree of drafts");
     }
     setTree(from);
-    // The next pass of the same width is encoded while the GPU is busy.
-    Ahead& a = ahead[T];
-    auto encode = [&] {
-        a.cmd = Cmd();
-        a.cmd.begin();
-        encodePass(a.cmd, s.stepIds, T, s.par, T);
-        a.cmd.finish();
-        a.ready = true;
-    };
-    if (!a.ready) encode();
-    Cmd c = a.cmd;
+    live[on].stepT = T;
+}
+
+void Glimmer::run(Cmd c, int T, const std::function<void()>& encode) {
     const double t0 = nowSec();
     c.commitSignal();
     encode();
@@ -168,26 +166,67 @@ void Glimmer::step(const int* ids, int T, const int* after) {
     times.step += dt;
     if (lastPass.cb) times.gpu += lastPass.gpuSeconds();   // complete by now, unlike this one
     lastPass = c;
-    stepT = T;
+}
+
+void Glimmer::step(const int* ids, int T, const int* after) {
+    take(ids, T, after);
+    memcpy(s.stepIds.host(), ids, T * sizeof(int));
+    // The next pass of the same width is encoded while the GPU is busy.
+    Ahead& a = live[on].ahead[T];
+    auto encode = [&] {
+        a.cmd = Cmd();
+        a.cmd.begin();
+        encodePass(a.cmd, s.stepIds, T, {spanOf(on, 0, T)}, T);
+        a.cmd.finish();
+        a.ready = true;
+    };
+    if (!a.ready) encode();
+    run(a.cmd, T, encode);
+}
+
+void Glimmer::stepAll(const std::vector<Part>& parts) {
+    const int was = on;
+    int T = 0;
+    Spans spans;
+    std::vector<std::pair<int, int>> shape;
+    for (const Part& p : parts) {
+        check(T + p.T <= kStep, "too many tokens for a shared pass");
+        use(p.lane);
+        take(p.ids, p.T, p.after);
+        memcpy((int*)s.stepIds.host() + T, p.ids, p.T * sizeof(int));
+        spans.push_back(spanOf(p.lane, T, p.T));
+        shape.push_back({p.lane, p.T});
+        T += p.T;
+    }
+    use(was);
+    auto encode = [&] {
+        together.cmd = Cmd();
+        together.cmd.begin();
+        encodePass(together.cmd, s.stepIds, T, spans, T);
+        together.cmd.finish();
+        together.parts = shape;
+    };
+    if (together.parts != shape) encode();
+    run(together.cmd, T, encode);
 }
 
 void Glimmer::commit(int accepted, const int* path) {
-    check(accepted >= 1 && accepted <= stepT, "bad accept count");
+    check(accepted >= 1 && accepted <= live[on].stepT, "bad accept count");
     // Upwards, so that nothing is overwritten that still has to move.
     for (int i = 0; path && i < accepted; i++) {
-        check(path[i] < stepT && (i ? path[i] > path[i - 1] : path[i] == 0), "bad path of drafts");
+        check(path[i] < live[on].stepT && (i ? path[i] > path[i - 1] : path[i] == 0), "bad path of drafts");
         if (path[i] != i) moveState(pos + path[i], pos + i);
     }
     pos += accepted;
     seq->cut(pos);
-    stepT = 0;
+    live[on].stepT = 0;
 }
 
 int Glimmer::draft(int next, int* out, int k, const Dice& dice, int place, int* after) {
     if (!speculate || k < 1) return 0;
     const double t0 = nowSec();
     setPos();
-    k = drafter.draft(next, out, after, k, dice, place, {embed, lmHead, s.x, s.in, s.inSums, s.p, s.act, s.actSums, s.q, s.y, s.ySums, s.br, ropeFreq, s.par});
+    k = drafter.draft(next, out, after, k, dice, place, {embed, lmHead, s.x, s.in, s.inSums, s.p, s.act, s.actSums, s.q, s.y, s.ySums, s.br, ropeFreq, live[on].par});
     times.draft += nowSec() - t0;
     return k;
 }
@@ -205,7 +244,7 @@ void Glimmer::profile(int T, int ctx) {
             Cmd c;
             c.only = only;
             c.begin();
-            encodePass(c, s.ids, T, pos, T > kStep ? 1 : T);
+            encodePass(c, s.ids, T, {{on, 0, T, pos, T > kStep ? s.line : live[on].depth}}, T > kStep ? 1 : T);
             c.finish();
             [c.cb commit];
             [c.cb waitUntilCompleted];

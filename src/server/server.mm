@@ -26,12 +26,13 @@ void Server::holdMemory() {
         auto idle = [&] { return idleSec > 0 && nowSec() - lastUse > idleSec; };
         if (!model.awake()) continue;
         if (!idle()) { model.keepResident(); continue; }
-        turns.acquire([] { return true; });
+        TurnQueue::Place place;
+        if (!turns.enterAlone(place)) continue;
         if (idle()) {   // no request came first
             model.sleep();
             console.note("idle, weights freed");
         }
-        turns.release();
+        turns.leave(place);
     }
 }
 
@@ -101,8 +102,33 @@ void Server::chat(HttpConnection& c, const std::string& body) {
         return std::exchange(first, false) || reply->alive();
     };
 
+    TurnQueue::Place place;
+    place.entry = [&] {
+        const SessionCache::Entry e = cache.entry(prompt.ids, prompt.images);
+        return e == SessionCache::Entry::kNow ? TurnQueue::Entry::kNow : e == SessionCache::Entry::kLater ? TurnQueue::Entry::kLater : TurnQueue::Entry::kFull;
+    };
+    const auto alive = [&] { return reply->alive(); };
+    on.relay.due = [&] { return turns.due(place); };
+    on.relay.pass = [&] {
+        const Console::Progress mine = console.pause();
+        console.waiting++;
+        const bool wanted = turns.pass(place, alive);
+        console.waiting--;
+        console.resume(mine);
+        return wanted;
+    };
+    on.relay.writers = [&] {
+        const TurnQueue::Writers w = turns.writers(place);
+        return std::pair(w.count, w.index);
+    };
+    on.relay.share = [&](SharedStep& step, const auto& run) {
+        const Console::Progress mine = console.pause();
+        const bool wanted = turns.share(place, step, run, alive);
+        console.resume(mine);
+        return wanted;
+    };
     console.waiting++;
-    const bool turn = turns.acquire([&] { return reply->alive(); });
+    const bool turn = turns.enter(place, alive);
     console.waiting--;
     if (!turn) return;
     GenResult g;
@@ -125,7 +151,6 @@ void Server::chat(HttpConnection& c, const std::string& body) {
         }
     } catch (const std::exception& e) {
         error = e.what();
-        cache.dropLive();
     }
     [[NSProcessInfo processInfo] endActivity:awake];
     lastUse = nowSec();
@@ -133,7 +158,7 @@ void Server::chat(HttpConnection& c, const std::string& body) {
     if (error.size()) console.failed(error);
     else console.finished({.prompt = g.prompt, .cached = g.cached, .fresh = g.fresh, .completion = (int)g.ids.size(),
                            .prefillSec = g.prefillSec, .decodeSec = g.decodeSec, .reason = reason});
-    turns.release();
+    turns.leave(place);
 
     if (error.size()) { reply->fail(error); return; }
     usage.prompt = g.prompt;

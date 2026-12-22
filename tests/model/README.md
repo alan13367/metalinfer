@@ -6,6 +6,7 @@ Stop any running server first; two copies of the model do not fit in 36 GB.
 make model-tests
 build/tests/sessions ~/Models/mlx-community/Qwen4-35B-A3B-oQ4e-mtp     # conversation cache against uncached runs
 build/tests/passes ~/Models/mlx-community/Qwen4-35B-A3B-oQ4e-mtp       # passes of 2 to 8 tokens against single tokens
+build/tests/together ~/Models/mlx-community/Qwen4-35B-A3B-oQ4e-mtp     # passes that several sequences share against single tokens
 build/tests/offload ~/Models/mlx-community/Qwen4-35B-A3B-oQ4e-mtp      # prefill with the Neural Engine against the GPU alone
 build/tests/vision ~/Models/mlx-community/Qwen4-35B-A3B-oQ4e-mtp picture.png out   # the vision tower alone
 
@@ -13,7 +14,7 @@ build/tests/vision ~/Models/mlx-community/Qwen4-35B-A3B-oQ4e-mtp picture.png out
 python3 tests/model/server_test.py 8080                                # the API, end to end
 ```
 
-`sessions` and `passes` also take the directory of Muse Glimmer. Its logits are compared with MLX at fp32 in a Python that has mlx-vlm:
+`sessions`, `passes` and `together` also take the directory of Muse Glimmer. Its logits are compared with MLX at fp32 in a Python that has mlx-vlm:
 
 ```sh
 ./metalinfer force ids.txt out.txt 8 --model glimmer

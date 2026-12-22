@@ -18,7 +18,10 @@ public:
     void emitted(int token) { text.push_back(token); }
     /// Drafts up to `most` tokens for a pass that begins with the last emitted one.
     /// after[i] is the index in that pass of the token that out[i] follows.
-    int propose(int* out, int* after, int most);
+    /// `sharers`: how many requests share the pass.
+    int propose(int* out, int* after, int most, int sharers = 1);
+    /// Only the first n tokens of the last proposal were in the pass.
+    void cut(int n);
     /// How many tokens of the last proposal turned out right.
     void result(int right);
 

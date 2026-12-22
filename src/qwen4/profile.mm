@@ -21,9 +21,9 @@ void Qwen4::profile(int T, int ctx) {
         tile(seq->k[li], Sequence::kVec); tile(seq->v[li], Sequence::kVec); tile(seq->pool[li], Sequence::kPool);
     }
     seq->place(0, ctx + T);
-    if (T <= kStep) readInputs(in[kStepInputs], n / 2, T);
+    if (T <= kStep) readInputs(me().in, n / 2, T);
     pos = ctx;
-    replays = 1;
+    me().replays = 1;
     setPassArgs();
     double sum = 0;
     auto timeOf = [&](Pipe only) {
@@ -32,7 +32,7 @@ void Qwen4::profile(int T, int ctx) {
             Cmd c;
             c.begin();
             if (T > kStep) for (int li = 0; li < cfg.nLayers; li++) encodeChunk(c, li, T, pos, li > 0);
-            else encodeStep(c, T, pos + T, true);
+            else encodeStep(c, me().in, T, {spanOf(on, 0, T, pos + T)}, true);
             c.wait();
         }
         for (int r = 0; r < (T > kStep ? 2 : 8); r++) {
@@ -40,7 +40,7 @@ void Qwen4::profile(int T, int ctx) {
             c.only = only;
             c.begin();
             if (T > kStep) for (int li = 0; li < cfg.nLayers; li++) encodeChunk(c, li, T, pos, li > 0);
-            else encodeStep(c, T, pos + T, true);
+            else encodeStep(c, me().in, T, {spanOf(on, 0, T, pos + T)}, true);
             c.wait();
             best = std::min(best, c.gpuSeconds());
         }

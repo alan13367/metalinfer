@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <ctime>
 #include <unistd.h>
+#include <utility>
 
 // The terminal's own colours, which fit light and dark themes.
 static const char *kBold = "1", *kDim = "2", *kRed = "31", *kGreen = "32", *kYellow = "33", *kBlue = "34", *kMagenta = "35", *kCyan = "36";
@@ -91,7 +92,7 @@ std::string Console::gradient(const std::vector<std::string>& glyphs) const {
 void Console::animate() {
     std::unique_lock<std::mutex> lock(mutex);
     while (!stop) {
-        if (phase == kNone) { changed.wait(lock); continue; }
+        if (at.phase == kNone) { changed.wait(lock); continue; }
         // One write per frame. Without line wrap, so that a narrow window cuts
         // the line instead of leaving half of every frame behind.
         const std::string s = "\r\033[K\033[?7l" + status() + "\033[?7h";
@@ -105,27 +106,27 @@ void Console::animate() {
 
 std::string Console::status() {
     static const char* kSpinner[] = {"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"};
-    const double now = nowSec(), elapsed = now - began;
-    const char* style = phase == kReading ? kBlue : phase == kThinking ? kMagenta : phase == kWriting ? kGreen : phase == kCalling ? kCyan : kYellow;
-    const char* name = phase == kReading ? "reading" : phase == kThinking ? "thinking" : phase == kWriting ? "writing" : phase == kCalling ? "calling" : "loading";
+    const double now = nowSec(), elapsed = now - at.began;
+    const char* style = at.phase == kReading ? kBlue : at.phase == kThinking ? kMagenta : at.phase == kWriting ? kGreen : at.phase == kCalling ? kCyan : kYellow;
+    const char* name = at.phase == kReading ? "reading" : at.phase == kThinking ? "thinking" : at.phase == kWriting ? "writing" : at.phase == kCalling ? "calling" : "loading";
     std::string s = "  " + paint(style, kSpinner[frame % std::size(kSpinner)]) + " " + paint(style, fmt("%-9s", name));
-    if (phase == kLoading) s += "the model  " + paint(kDim, duration(elapsed));
-    else if (phase == kReading) {
-        s += speed("PP", kBlue, done, elapsed) + "  ";
-        if (done) {
-            const int full = (int)((long long)kBar * done / total);
+    if (at.phase == kLoading) s += "the model  " + paint(kDim, duration(elapsed));
+    else if (at.phase == kReading) {
+        s += speed("PP", kBlue, at.done, elapsed) + "  ";
+        if (at.done) {
+            const int full = (int)((long long)kBar * at.done / at.total);
             std::string rest;
             for (int i = 0; i < kBar; i++) {   // the gradient belongs to the whole bar, not to its filled part
                 if (i < full) s += paint(fmt("38;5;%d", kGradient[i * std::size(kGradient) / kBar]).c_str(), "━");
                 else rest += "─";
             }
-            s += paint(kDim, rest) + fmt(" %3d%%  ", (int)(100ll * done / total)) + paint(kDim, duration((total - done) / rate(done, elapsed)) + " left  ");
+            s += paint(kDim, rest) + fmt(" %3d%%  ", (int)(100ll * at.done / at.total)) + paint(kDim, duration((at.total - at.done) / rate(at.done, elapsed)) + " left  ");
         }
-        s += grouped(total ? total : prompt) + paint(kDim, total && total < prompt ? " new tokens" : " tokens");
+        s += grouped(at.total ? at.total : at.prompt) + paint(kDim, at.total && at.total < at.prompt ? " new tokens" : " tokens");
     } else {
-        s += speed("GEN", kGreen, tokens - 1, now - firstToken) + "  " + speed("PP", kBlue, total, firstToken - began) + "  " +
-             grouped(tokens) + paint(kDim, " tokens  " + duration(elapsed));
-        if (phase == kCalling && tools.size()) s += paint(kCyan, "  → " + tools.back());
+        s += speed("GEN", kGreen, at.tokens - 1, now - at.firstToken) + "  " + speed("PP", kBlue, at.total, at.firstToken - at.began) + "  " +
+             grouped(at.tokens) + paint(kDim, " tokens  " + duration(elapsed));
+        if (at.phase == kCalling && at.tools.size()) s += paint(kCyan, "  → " + at.tools.back());
     }
     if (waiting > 0) s += paint(kYellow, fmt("  +%d waiting", (int)waiting));
     return s;
@@ -149,38 +150,54 @@ std::string Console::summary() const {
 }
 
 void Console::enter(Phase p) {
-    if (phase == p) return;
-    const bool asleep = phase == kNone;
-    phase = p;
+    if (at.phase == p) return;
+    const bool asleep = at.phase == kNone;
+    at.phase = p;
     if (asleep) changed.notify_all();
 }
 
 void Console::loading() {
     std::lock_guard<std::mutex> lock(mutex);
-    began = nowSec();
+    at.began = nowSec();
     enter(kLoading);
 }
 
 void Console::reading(int n) {
     std::lock_guard<std::mutex> lock(mutex);
-    began = nowSec();
-    prompt = n;
-    done = total = tokens = 0;
-    tools.clear();
+    at.began = nowSec();
+    at.prompt = n;
+    at.done = at.total = at.tokens = 0;
+    at.tools.clear();
     enter(kReading);
 }
 
 void Console::progress(int d, int t) {
     std::lock_guard<std::mutex> lock(mutex);
-    done = d;
-    total = t;
+    at.done = d;
+    at.total = t;
 }
 
 void Console::token(bool thinking) {
     std::lock_guard<std::mutex> lock(mutex);
-    if (!tokens++) firstToken = nowSec();
+    if (!at.tokens++) at.firstToken = nowSec();
     if (thinking) enter(kThinking);
-    else if (phase != kCalling) enter(kWriting);
+    else if (at.phase != kCalling) enter(kWriting);
+}
+
+Console::Progress Console::pause() {
+    std::lock_guard<std::mutex> lock(mutex);
+    Progress p = std::exchange(at, {});
+    p.paused = nowSec();
+    return p;
+}
+
+void Console::resume(const Progress& p) {
+    std::lock_guard<std::mutex> lock(mutex);
+    const bool asleep = at.phase == kNone;
+    at = p;
+    at.began += nowSec() - p.paused;
+    at.firstToken += nowSec() - p.paused;
+    if (asleep) changed.notify_all();
 }
 
 void Console::writing() {
@@ -190,7 +207,7 @@ void Console::writing() {
 
 void Console::calling(const std::string& tool) {
     std::lock_guard<std::mutex> lock(mutex);
-    tools.push_back(printable(tool, 40));
+    at.tools.push_back(printable(tool, 40));
     enter(kCalling);
 }
 
@@ -199,7 +216,7 @@ void Console::calling(const std::string& tool) {
 // ---------------------------------------------------------------------------
 void Console::print(const std::string& line) {
     std::string s = (drawn ? "\r\033[K" : "") + line + "\n";
-    drawn = live_ && phase == kNone;
+    drawn = live_ && at.phase == kNone;
     if (drawn) s += "\033[?7l" + summary() + "\033[?7h";
     fwrite(s.data(), 1, s.size(), out);
     fflush(out);
@@ -207,8 +224,8 @@ void Console::print(const std::string& line) {
 
 void Console::banner(const ServerFacts& f) {
     std::lock_guard<std::mutex> lock(mutex);
-    const double loaded = nowSec() - began;
-    phase = kNone;
+    const double loaded = nowSec() - at.began;
+    at.phase = kNone;
     if (!live_) {
         print(fmt("[serve] %s (model %s, context %d)", f.url.c_str(), f.model.c_str(), f.context));
         return;
@@ -240,13 +257,13 @@ void Console::rejected(const std::string& why) {
 
 void Console::failed(const std::string& why) {
     std::lock_guard<std::mutex> lock(mutex);
-    phase = kNone;
+    at.phase = kNone;
     print(live_ ? "  " + paint(kDim, timeOfDay()) + "  " + paint(kRed, "✗ error  ") + printable(why, 1000) : "[serve] error: " + why);
 }
 
 void Console::finished(const RequestStats& r) {
     std::lock_guard<std::mutex> lock(mutex);
-    phase = kNone;
+    at.phase = kNone;
     const double in = rate(r.fresh, r.prefillSec), made = rate(r.completion, r.decodeSec);
     if (!live_) {
         print(fmt("[serve] prompt %d (%d cached, %d new in %.1fs = %.0f tok/s) | %d tok in %.1fs = %.0f tok/s | %s", r.prompt, r.cached, r.fresh,
@@ -263,5 +280,5 @@ void Console::finished(const RequestStats& r) {
           speed("PP", kBlue, r.fresh, r.prefillSec) + "  " + speed("GEN", kGreen, r.completion, r.decodeSec) +
           fmt("  %7s", grouped(r.prompt).c_str()) + paint(kDim, fmt(" in, %3d%% cached", r.prompt ? (int)(100ll * r.cached / r.prompt) : 0)) +
           fmt("  %6s", grouped(r.completion).c_str()) + paint(kDim, " out  " + duration(r.prefillSec + r.decodeSec)) +
-          (cancelled ? paint(kYellow, "  cancelled") : cut ? paint(kYellow, "  token limit") : tools.size() ? paint(kCyan, "  → " + countedNames(tools)) : ""));
+          (cancelled ? paint(kYellow, "  cancelled") : cut ? paint(kYellow, "  token limit") : at.tools.size() ? paint(kCyan, "  → " + countedNames(at.tools)) : ""));
 }

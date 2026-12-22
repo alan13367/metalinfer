@@ -186,7 +186,7 @@ void Qwen4::loadPipelines() {
     one = family("_one");
     multi = family("_multi");
     ps = {p("hc_norm"), p("attn_prep"), p("idx_keys"), p("idx_raw"), p("idx_query"), p("idx_score"), p("idx_select"),
-          p("attn_step"), p("attn_short"), p("attn_batch"), p("gdn_step"), p("ple_gate"), p("ple_add")};
+          p("attn_step"), p("attn_short"), p("attn_batch"), p("gdn_step"), p("gdn_conv"), p("ple_gate"), p("ple_add")};
     pf = {p("pf_embed"), p("pf_image"), p("pf_rows"), p("pf_score"), p("pf_dot"), p("pf_hcact"), p("pf_hcmix"), p("pf_conv"), p("pf_ring"),
           p("pf_gdn"), p("pf_gnorm"), p("pf_glu"), p("pf_sort"), p("pf_xglu"), p("pf_xdown"), p("pf_moesum")};
     qmm = {Tiled("wide"), Tiled("up"), Tiled("proj"), Tiled("oproj"), Tiled("router"), Tiled("sglu"), Tiled("sdown")};

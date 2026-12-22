@@ -27,7 +27,7 @@ xcrun metal -std=metal3.2 -fsyntax-only build/kernels.metal    # check kernels, 
 
 `main.cpp` → `cli` → `server` → `engine` → `model` → `text`, `gpu` → `image` → `base`. A folder only includes from the ones after it, and `text` and `gpu` do not include each other. `qwen4` and `glimmer` implement the interface in `model/model.h`; only `loadModel` in `src/cli/session.mm` includes them, and they do not include each other. How to add a family is in docs/architecture.md. `text` and the protocol code in `server` stay free of GPU code, so that the unit tests can run without a model.
 
-- The Makefile finds sources by wildcard, one folder deep: `src/*/*.cpp`, `src/*/*.mm`, `tests/unit/*.cpp`, `tests/model/*.mm`.
+- The Makefile finds sources by wildcard, one folder deep: `src/*/*.cpp`, `src/*/*.mm`, `tests/unit/*.cpp`, `tests/unit/*.mm`, `tests/model/*.mm`.
 - A new kernel file has to be added to `KERNELS` in the Makefile. `common.metal` comes first, because all of them are compiled as one unit.
 - Kernels are looked up by name in `loadPipelines` (`load.mm` of each family) and in `src/glimmer/dense_ops.mm`, often with a suffix. For Qwen4: `_one` for passes of 1 token, `_multi` for 2 to 8, `_rest` for the small tiles of a prefill matrix. A search for the full name may find nothing although the kernel is used.
 - Shapes are constants in `kernels/common.metal` and `kernels/glimmer.metal`, and `load` checks the model against the same numbers. The loader rearranges the weights for the kernels, so a change of layout needs both sides.
@@ -40,6 +40,7 @@ xcrun metal -std=metal3.2 -fsyntax-only build/kernels.metal    # check kernels, 
 - fp16 overflows at 256 squared, and the first token of a prompt comes close to that. Scale values down before squaring them on the Neural Engine.
 - Rows and columns that only fill up a tile hold leftovers of an earlier pass. A weight of zero does not remove a NaN, so write zeros over them where they enter a sum.
 - `kernels/dense.metal` sums 64 products in fp16, so its inputs are scaled (`kIn`, `kAct`), and every buffer of inputs needs its sums per 64 columns: write both with `put_input`.
+- Only the thread that has the turn (`TurnQueue`) may use the model or the `SessionCache`. Whatever belongs to one sequence goes into the lane (`Live`), not into the model or `Scratch`.
 - All images are the same token. What compares or cuts a history has to look at `Sequence::pictures` too.
 - Use `AneProgram::silu`, not the built-in one of Core ML, which is inaccurate.
 - Drafts may only change the speed. Emitted tokens always come from the model's own logits. Random choices go through `Dice`, whose noise depends only on seed, place and token.

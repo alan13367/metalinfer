@@ -2,6 +2,6 @@
 
 void Model::detach(Sequence* q) {
     if (seq != q) return;
-    attach(&own);
+    attach(&own[on]);
     reset();
 }

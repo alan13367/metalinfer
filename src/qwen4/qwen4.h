@@ -28,6 +28,7 @@ public:
     void restore(MBuf blob, int at) override;
     bool prefill(const int* ids, int n, const PrefillHooks* hooks = nullptr, const std::vector<ImageSpan>& images = {}) override;
     void step(const int* ids, int T, const int* after) override;
+    void stepAll(const std::vector<Part>& parts) override;
     void commit(int accepted, const int* path) override;
     int draft(int next, int* out, int k, const Dice& dice, int place, int* after) override;
     using Model::draft;
@@ -39,7 +40,6 @@ private:
     static constexpr int kDraftVocab = 131072;   // the draft only considers the most common tokens
     static constexpr int kPleRing = 8192; // PLE conv history (power of two, > kChunk + 9)
     static constexpr int kHidden = 512;   // hidden streams kept for the draft head (power of two)
-    static constexpr int kStepInputs = 3; // in[] slot of step(); prefill uses the ones before
     static constexpr int kGrow = 32768;   // KV cache growth step, tokens
     static constexpr size_t kScores = 16 << 20;   // block scores held at once
     static constexpr size_t kArena = 24640;       // scratch floats per token that stages share
@@ -54,36 +54,49 @@ private:
     std::vector<LayerW> layers;           // the MTP layer, if any, comes last
     bool speculate = false, useAne = false;
 
-    // --- live state: the recurrences at the current position.
-    int replays = 0, replaySlot = 0;      // accepted updates gdnState does not have yet
-    std::vector<MBuf> gdnState, gdnReplay, gdnRing, idxRaw;
-    MBuf pleRing, ropeFreq;
-    int mtpPos = 0;                       // positions the draft head has seen
-    MBuf hidden;                          // ring of final hidden streams
-    int stepT = 0;                        // tokens of the uncommitted step()
+    MBuf ropeFreq;
+    struct Inputs { MBuf ids, rows; } in[3], mixed;   // of the chunks of a prefill, and of a shared pass
+    typedef std::array<int, 3> Ngram;     // a token and the two before it, which choose its table rows
+    struct Ahead { Cmd cmd; int limit = 0; };
+    /// The live state of a lane: the recurrences at its position.
+    struct Live {
+        int replays = 0, replaySlot = 0;  // accepted updates gdnState does not have yet
+        std::vector<MBuf> gdnState, gdnReplay, gdnRing, idxRaw;
+        MBuf pleRing;
+        int mtpPos = 0;                   // positions the draft head has seen
+        MBuf hidden;                      // ring of final hidden streams
+        int stepT = 0;                    // tokens of the uncommitted step()
+        MBuf par;                         // see setPassArgs()
+        Inputs in;                        // of step()
+        Ngram stepRows[kStep];            // whose rows are in there
+        Ahead ahead[kStep + 1];           // passes encoded in advance, by width
+    } live[kLanes];
+    Live& me() { return live[on]; }
+    const Live& me() const { return live[on]; }
+    /// Some tokens of a pass that belong to one lane. limit: the longest context
+    /// that the encoded pass has to handle; replay: the updates it applies first.
+    struct Span { int lane, first, T; Arg at; int limit; MBuf replay; };
+    typedef std::vector<Span> Spans;
+    struct { std::vector<Part> parts; std::vector<int> limits; Cmd cmd; } together;   // the next shared pass, if its parts are alike
 
     struct Scratch {
-        MBuf x, nrm, dn, mxd, br, p, gy, q, rl, idx, sc, slot, act, sact, sg, plE, plP, plG, iq, score, sel, logits, par, settle;
+        MBuf x, nrm, dn, mxd, br, p, gy, q, rl, idx, sc, slot, act, sact, sg, plE, plP, plG, iq, score, sel, logits, settle;
         MBuf mE, mEn, mEp, mHn, mHp, mLog, mIds, mOut, mBest;
         MBuf up, qkv, sg2, xout, shd, ord, inv, task, args, rms;   // prefill only
     } s;
     MBuf arena;
     Offload offload;
     Vision vision;
-    struct Inputs { MBuf ids, rows; } in[kStepInputs + 1];
-    typedef std::array<int, 3> Ngram;     // a token and the two before it, which choose its table rows
-    Ngram stepRows[kStep];                // whose rows in[kStepInputs] holds
     struct Pipes {
         Pipe proj, head, hcDown, oproj, hcUp, gdnProj, router, topk, glu, sglu, moeDown;
     } one, multi;
-    struct { Pipe hcNorm, attnPrep, idxKeys, idxRaw, idxQuery, idxScore, idxSelect, attnStep, attnShort, attnBatch, gdnStep, pleGate, pleAdd; } ps;
+    struct { Pipe hcNorm, attnPrep, idxKeys, idxRaw, idxQuery, idxScore, idxSelect, attnStep, attnShort, attnBatch, gdnStep, gdnConv, pleGate, pleAdd; } ps;
     struct {
         Pipe embed, image, rows, score, dot, hcAct, hcMix, conv, ring, gdn, gnorm, glu, sort, xglu, xdown, moeSum;
     } pf;
     struct { Tiled wide, up, proj, oproj, router, sglu, sdown; } qmm;
     Pipe sharedDown, pRms, pMtpSum, pHidden, pArgPart, pArgPick, pAnePut, pAneGet, pAnePutGates, pAneGetGates, pAneNorm, pAneStream, pAneAdd;
 
-    struct Ahead { Cmd cmd; int limit = 0; } ahead[kStep + 1];   // passes encoded in advance, by width
     Cmd lastPass;
     double napSec[kStep + 1] = {0};       // how long step() may sleep before polling
 
@@ -97,6 +110,7 @@ private:
     static void layoutArena(Scratch& s, MBuf arena, size_t T);
     void allocState();
     void clearState();
+    void enterLane() override;
     /// Token i of a list and the two before it.
     Ngram ngramAt(const std::vector<int>& tokens, int i) const;
     /// Where the 16 table rows of a token are.
@@ -110,12 +124,13 @@ private:
     void encodeMul(Cmd& c, Mul kind, const QMat& w, MBuf x, MBuf y, int T, int rows, MBuf ring = {}, MBuf conv = {}, Arg at = 0);
     /// Whether a context of n tokens has more key blocks than attention may use.
     static bool needsSparse(int n) { return n / 4 > 512; }
-    void encodeAttn(Cmd& c, int li, int T, Arg at, int limit);
+    /// `score`: where in s.score the scores of the key blocks go.
+    void encodeAttn(Cmd& c, int li, const Span& n, size_t score = 0);
     void encodeHC(Cmd& c, const HcW& h, int T, bool write);
     void encodeMoe(Cmd& c, const MoeW& m, int T);
-    void encodeGdnStep(Cmd& c, int li, int T, MBuf replay);
+    void encodeGdnStep(Cmd& c, int li, const Span& n);
     void encodeSettle(Cmd& c);
-    void encodeLayer(Cmd& c, int li, int T, Arg at, int limit, bool write);
+    void encodeLayer(Cmd& c, int li, int T, const Spans& spans, bool write);
     void encodeChunkHC(Cmd& c, const HcW& h, int T, bool write);
     void encodeChunkMix(Cmd& c, const HcW& h, int T);
     // Parts of a layer for a chunk.
@@ -127,11 +142,20 @@ private:
     void encodeChunk(Cmd& c, int li, int T, int at, bool write);
     Scratch partScratch(int index, int first, int size) const;
     void encodeShared(Cmd& c, int T);
-    void encodeHidden(Cmd& c, MBuf x, Arg at, int T);
+    void encodeHidden(Cmd& c, MBuf x, MBuf hidden, Arg at, int T);
     void encodeMtp(Cmd& c, MBuf streams, MBuf next, int T, int at, bool logits);
     int encodeCatchUp(Cmd& c, int next, bool logits);
     void flushMtp(int next);
-    void encodeStep(Cmd& c, int T, int limit, bool allLogits);
+    void encodeStep(Cmd& c, const Inputs& from, int T, const Spans& spans, bool allLogits);
+    /// T tokens of a lane as part of a step, from place `first` on.
+    Span spanOf(int lane, int first, int T, int limit) const { return {lane, first, T, live[lane].par, limit, live[lane].par.at(2 * sizeof(int))}; }
+    /// Takes the tokens of a step into the sequence of the lane in use.
+    void take(const int* ids, int T);
+    /// Runs a pass of T tokens that was encoded in advance, and `encode` meanwhile.
+    void run(Cmd c, int T, const std::function<void()>& encode);
     void setPassArgs();
-    void dropAhead() { for (Ahead& a : ahead) a = {}; }
+    void dropAhead() {
+        for (Live& l : live) for (Ahead& a : l.ahead) a = {};
+        together = {};
+    }
 };

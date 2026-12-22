@@ -24,6 +24,7 @@ public:
     bool prefill(const int* ids, int n, const PrefillHooks* hooks = nullptr, const std::vector<ImageSpan>& images = {}) override;
     bool branches() const override { return true; }
     void step(const int* ids, int T, const int* after) override;
+    void stepAll(const std::vector<Part>& parts) override;
     void commit(int accepted, const int* path) override;
     int draft(int next, int* out, int k, const Dice& dice, int place, int* after) override;
     float* logits(int t = 0) const override { return (float*)s.logits.host() + (size_t)t * nVocab; }
@@ -52,17 +53,19 @@ private:
 
     struct Scratch {
         MBuf x, in, inSums, p, act, actSums, q, y, ySums, br, logits;
-        MBuf ids, stepIds, par;   // par: the position, for passes encoded in advance
-        MBuf depth, sees, line;   // the tree of a step: see gl_prep and gl_attn; line: the depths of a chunk
+        MBuf ids, stepIds, line;   // line: the depths of a chunk
     } s;
     struct Pipes { Pipe embed, norm, act, prep, attnStep, attnMany, tap, limit, image; } ps;
 
-    // --- live state: keys and values of the layers with a window. The other
-    // layers have theirs in the attached sequence.
-    std::vector<MBuf> ringK, ringV;
-    int stepT = 0;                         // tokens of the uncommitted step()
-
-    struct Ahead { Cmd cmd; bool ready = false; } ahead[kStep + 1];
+    struct Ahead { Cmd cmd; bool ready = false; };
+    /// The live state of a lane.
+    struct Live {
+        std::vector<MBuf> ringK, ringV;    // of the layers with a window; the others have theirs in the sequence
+        MBuf par, depth, sees;             // the position and the tree of a step, for passes encoded in advance: see gl_prep and gl_attn
+        int stepT = 0;                     // tokens of the uncommitted step()
+        Ahead ahead[kStep + 1];
+    } live[kLanes];
+    struct { std::vector<std::pair<int, int>> parts; Cmd cmd; } together;   // the next shared pass, if its (lane, tokens) are the same
     Cmd lastPass;
     double napSec[kStep + 1] = {};
 
@@ -73,14 +76,22 @@ private:
     /// One pass: embeds T tokens from `ids`, and runs all layers. logits: of how
     /// many tokens at the end. `images`: those of the whole sequence, if any are
     /// among the tokens.
-    void encodePass(Cmd& c, MBuf ids, int T, Arg at, int logits, const std::vector<ImageSpan>& images = {});
+    typedef std::vector<GlimmerDrafter::Span> Spans;
+    void encodePass(Cmd& c, MBuf ids, int T, const Spans& spans, int logits, const std::vector<ImageSpan>& images = {});
     /// Computes the embeddings of the pictures up to `end` that are not ready.
     /// False if a hook stopped it.
     bool look(const std::vector<ImageSpan>& images, int end, const PrefillHooks* hooks);
     /// cacheOnly: just the keys and values, which is all that a chunk needs of the
     /// last layer unless its logits are wanted.
-    void encodeLayer(Cmd& c, int li, int T, Arg at, bool cacheOnly);
-    void setPos() { *(int*)s.par.host() = pos; }
+    void encodeLayer(Cmd& c, int li, int T, const Spans& spans, bool cacheOnly);
+    /// T tokens of a lane as part of a step, from place `first` on.
+    GlimmerDrafter::Span spanOf(int lane, int first, int T) const { return {lane, first, T, live[lane].par, live[lane].depth}; }
+    void enterLane() override;
+    /// Takes the tokens of a step into the sequence of the lane in use.
+    void take(const int* ids, int T, const int* after);
+    /// Runs a pass of T tokens that was encoded in advance, and `encode` meanwhile.
+    void run(Cmd c, int T, const std::function<void()>& encode);
+    void setPos() { *(int*)live[on].par.host() = pos; }
     /// Which token each of a step follows, as in step(). Null: the one before.
     void setTree(const int* after);
     /// Moves what the caches hold for one position to another.

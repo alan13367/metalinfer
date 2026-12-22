@@ -30,39 +30,46 @@ void Qwen4::allocState() {
     s.mIds = al(kHidden); s.mOut = al(kStep); s.mBest = al(64);
     s.iq = al(T * 512); s.sel = al(T * 513); s.score = al(kScores);
     s.logits = al((size_t)kStep * cfg.vocab); s.mLog = al(cfg.vocab);
-    s.par = al(4); s.settle = al(2);
-    hidden = al((size_t)kHidden * 8192);
+    s.settle = al(2);
     arena = al(T * kArena);
     layoutArena(s, arena, T);
-    for (int i = 0; i <= kStepInputs; i++) {
-        const size_t n = i == kStepInputs ? kStep : T;
-        in[i].ids = al(n + 1);
-        in[i].rows = MBuf(Metal::get().alloc(n * 16 * 80));
-    }
-    for (Ngram& n : stepRows) n.fill(-1);
+    auto inputs = [&](size_t n) { return Inputs{al(n + 1), MBuf(Metal::get().alloc(n * 16 * 80))}; };
+    for (Inputs& i : in) i = inputs(T);
+    mixed = inputs(kStep);
+    enterLane();
+}
+
+void Qwen4::enterLane() {
+    Live& l = me();
+    if (l.par.valid()) return;
+    auto al = [](size_t floats) { return Metal::get().allocNow(floats * F); };
+    l.hidden = al((size_t)kHidden * 8192);
+    l.in = {al(kStep + 1), Metal::get().allocNow((size_t)kStep * 16 * 80)};
+    for (Ngram& n : l.stepRows) n.fill(-1);
     const size_t nl = layers.size();
-    gdnState.resize(nl); gdnReplay.resize(nl); gdnRing.resize(nl); idxRaw.resize(nl);
+    l.gdnState.resize(nl); l.gdnReplay.resize(nl); l.gdnRing.resize(nl); l.idxRaw.resize(nl);
     for (size_t i = 0; i < nl; i++) {
-        if (layers[i].full) idxRaw[i] = al((size_t)64 * 128);
+        if (layers[i].full) l.idxRaw[i] = al((size_t)64 * 128);
         else {
-            gdnState[i] = al(kGdnState);
-            gdnReplay[i] = al((size_t)2 * kStep * 32 * 260);
-            gdnRing[i] = al((size_t)kConvRing * 8192);
+            l.gdnState[i] = al(kGdnState);
+            l.gdnReplay[i] = al((size_t)2 * kStep * 32 * 260);
+            l.gdnRing[i] = al((size_t)kConvRing * 8192);
         }
     }
-    pleRing = al((size_t)kPleRing * 8192);
+    l.pleRing = al((size_t)kPleRing * 8192);
+    l.par = al(4);   // last: it says that the rest is there
 }
 
 void Qwen4::clearState() {
-    replays = 0;
-    mtpPos = 0;
+    me().replays = 0;
+    me().mtpPos = 0;
     for (size_t i = 0; i < layers.size(); i++) {
         if (layers[i].full) continue;
-        memset(gdnState[i].host(), 0, kGdnState * F);
-        memset(gdnRing[i].host(), 0, (size_t)kConvRing * 8192 * F);
+        memset(me().gdnState[i].host(), 0, kGdnState * F);
+        memset(me().gdnRing[i].host(), 0, (size_t)kConvRing * 8192 * F);
     }
     // Only the 9 slots before position 0 are read before being written.
-    memset((float*)pleRing.host() + (size_t)(kPleRing - 9) * 8192, 0, (size_t)9 * 8192 * F);
+    memset((float*)me().pleRing.host() + (size_t)(kPleRing - 9) * 8192, 0, (size_t)9 * 8192 * F);
 }
 
 void Qwen4::reset() {
@@ -75,8 +82,8 @@ void Qwen4::attach(Sequence* to) {
     if (seq == to) return;
     seq = to;
     pos = 0;
-    replays = 0;
-    mtpPos = 0;
+    me().replays = 0;
+    me().mtpPos = 0;
     dropAhead();   // encoded against the other cache
 }
 
@@ -112,13 +119,13 @@ template <class Fn> void Qwen4::statePieces(int at, Fn f) const {
     const size_t row = 8192 * F;
     for (size_t i = 0; i < layers.size(); i++) {
         if (layers[i].full) {
-            for (int j = 1; j <= 3; j++) f(idxRaw[i], (size_t)((at - j) & 63) * 128 * F, 128 * F);
+            for (int j = 1; j <= 3; j++) f(me().idxRaw[i], (size_t)((at - j) & 63) * 128 * F, 128 * F);
             continue;
         }
-        f(gdnState[i], 0, kGdnState * F);
-        for (int j = 1; j <= 3; j++) f(gdnRing[i], ((at - j) & (kConvRing - 1)) * row, row);
+        f(me().gdnState[i], 0, kGdnState * F);
+        for (int j = 1; j <= 3; j++) f(me().gdnRing[i], ((at - j) & (kConvRing - 1)) * row, row);
     }
-    for (int j = 1; j <= 9; j++) f(pleRing, ((at - j) & (kPleRing - 1)) * row, row);
+    for (int j = 1; j <= 9; j++) f(me().pleRing, ((at - j) & (kPleRing - 1)) * row, row);
 }
 
 size_t Qwen4::snapBytes() const {
@@ -149,8 +156,8 @@ void Qwen4::save(MBuf blob) {
 
 void Qwen4::restore(MBuf blob, int at) {
     check(at <= (int)seq->history.size() && at <= seq->cap, "snapshot beyond the sequence");
-    replays = 0;
-    mtpPos = at;
+    me().replays = 0;
+    me().mtpPos = at;
     pos = at;
     seq->cut(at);
     seq->place(at, at + kStep);   // a draft may come next
